@@ -1,0 +1,11 @@
+/// Pure Blood zero-decode EXIF 2.32 (JEITA CP-3451C), TIFF 6.0 (Little-Endian `II` &
+/// Big-Endian `MM`), GPS WGS84 DMS/Decimal, and IPTC IIM v4 metadata extractor, serializer,
+/// and JPEG privacy sanitizer across JPEG, TIFF, PNG (`eXIf`), and WebP (`EXIF`) containers.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero OS/disk I/O, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "exif_tiff"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

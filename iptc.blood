@@ -1,0 +1,285 @@
+/// IPTC Information Interchange Model (IIM) Version 4 binary parser, serializer,
+/// and JPEG `APP13` (`"Photoshop 3.0\0"` + `8BIM` `0x0404`) wrapper.
+namespace exif_tiff
+
+/// IPTC IIM tag marker byte (`0x1C`).
+pub const IPTC_TAG_MARKER: u8 = 0x1Cu8
+/// IPTC IIM Record 2 (Application Record — editorial & photographic metadata).
+pub const IPTC_RECORD_APPLICATION: u8 = 2u8
+
+/// IPTC Record 2 dataset numbers (IIM v4.1 / v4.2).
+pub const IPTC_DS_OBJECT_NAME: u8 = 5u8
+pub const IPTC_DS_KEYWORDS: u8 = 25u8
+pub const IPTC_DS_DATE_CREATED: u8 = 55u8
+pub const IPTC_DS_TIME_CREATED: u8 = 60u8
+pub const IPTC_DS_BYLINE: u8 = 80u8
+pub const IPTC_DS_BYLINE_TITLE: u8 = 85u8
+pub const IPTC_DS_CITY: u8 = 90u8
+pub const IPTC_DS_PROVINCE_STATE: u8 = 95u8
+pub const IPTC_DS_COUNTRY_CODE: u8 = 100u8
+pub const IPTC_DS_COUNTRY: u8 = 101u8
+pub const IPTC_DS_HEADLINE: u8 = 105u8
+pub const IPTC_DS_CREDIT: u8 = 110u8
+pub const IPTC_DS_SOURCE: u8 = 115u8
+pub const IPTC_DS_COPYRIGHT_NOTICE: u8 = 116u8
+pub const IPTC_DS_CAPTION_ABSTRACT: u8 = 120u8
+pub const IPTC_DS_WRITER_EDITOR: u8 = 122u8
+
+/// Default anti-DoS ceiling for IPTC datasets in a single block.
+pub const MAX_IPTC_DATASETS: u64 = 1024u64
+
+/// Raw IPTC IIM dataset (`0x1C <record> <dataset> <len> <data>`).
+@derive(Eq, Show)
+pub struct IptcDataset {
+    /// IPTC record number (typically `1` Envelope or `2` Application).
+    pub record: u8,
+    /// IPTC dataset number within `record`.
+    pub dataset: u8,
+    /// Raw dataset payload bytes.
+    pub data: Vec<u8>,
+}
+
+/// Structured editorial / photographic IPTC IIM Record 2 metadata plus raw datasets.
+@derive(Eq, Show)
+pub struct IptcMetadata {
+    /// Object Name / Title (Record 2, Dataset 5).
+    pub object_name: Option<str>,
+    /// Repeatable Keywords (Record 2, Dataset 25).
+    pub keywords: Vec<str>,
+    /// Date Created `YYYYMMDD` (Record 2, Dataset 55).
+    pub date_created: Option<str>,
+    /// Time Created `HHMMSS±HHMM` (Record 2, Dataset 60).
+    pub time_created: Option<str>,
+    /// By-line / Photographer / Creator (Record 2, Dataset 80).
+    pub byline: Option<str>,
+    /// By-line Title (Record 2, Dataset 85).
+    pub byline_title: Option<str>,
+    /// City (Record 2, Dataset 90).
+    pub city: Option<str>,
+    /// Province / State (Record 2, Dataset 95).
+    pub province_state: Option<str>,
+    /// Country / Primary Location Code (Record 2, Dataset 100).
+    pub country_code: Option<str>,
+    /// Country / Primary Location Name (Record 2, Dataset 101).
+    pub country: Option<str>,
+    /// Headline (Record 2, Dataset 105).
+    pub headline: Option<str>,
+    /// Credit (Record 2, Dataset 110).
+    pub credit: Option<str>,
+    /// Source (Record 2, Dataset 115).
+    pub source: Option<str>,
+    /// Copyright Notice (Record 2, Dataset 116).
+    pub copyright_notice: Option<str>,
+    /// Caption / Abstract (Record 2, Dataset 120).
+    pub caption_abstract: Option<str>,
+    /// Writer / Editor (Record 2, Dataset 122).
+    pub writer_editor: Option<str>,
+    /// All raw IPTC IIM datasets in stream order (including non-Record-2 or vendor datasets).
+    pub raw_datasets: Vec<IptcDataset>,
+}
+
+/// Construct an empty `IptcMetadata`.
+pub fn IptcMetadata.new() -> IptcMetadata {
+    IptcMetadata {
+        object_name: .None,
+        keywords: Vec.new<str>(),
+        date_created: .None,
+        time_created: .None,
+        byline: .None,
+        byline_title: .None,
+        city: .None,
+        province_state: .None,
+        country_code: .None,
+        country: .None,
+        headline: .None,
+        credit: .None,
+        source: .None,
+        copyright_notice: .None,
+        caption_abstract: .None,
+        writer_editor: .None,
+        raw_datasets: Vec.new<IptcDataset>(),
+    }
+}
+
+/// Decode IPTC bytes as UTF-8 when valid, otherwise map bytes `0x80..0xFF` as ISO-8859-1 (Latin-1)
+/// so legacy editorial IPTC records preserve accented characters cleanly.
+priv fn decode_iptc_text(data: [u8]) -> str {
+    if std.bytes.is_valid_utf8(data) {
+        return std.text.from_utf8_slice(data) ?? ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+    for i in 0u64..data.len() {
+        let b: u8 = data[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            // Encode Latin-1 code point U+0080..U+00FF as 2-byte UTF-8.
+            out.push_byte(0xC0u8 | (b >> 6u8))
+            out.push_byte(0x80u8 | (b & 0x3Fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse raw IPTC IIM v4 records (`0x1C <record> <dataset> <len> <data>`), supporting both
+/// Standard DataSet Tags (`len <= 32767`) and Extended DataSet Tags (`len_field & 0x8000 != 0`).
+pub fn parse_iptc(bytes: [u8]) -> IptcMetadata fails { ExifError } {
+    let n: u64 = bytes.len()
+    let meta: IptcMetadata = IptcMetadata.new()
+    if n == 0u64 {
+        return meta
+    }
+
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+
+    while pos < n {
+        if count >= MAX_IPTC_DATASETS {
+            fail .EntryLimitExceeded { limit: MAX_IPTC_DATASETS }
+        }
+        // Minimum IPTC header: 1B marker (0x1C) + 1B record + 1B dataset + 2B length field = 5 bytes.
+        if n - pos < 5u64 {
+            fail .TruncatedInput { needed: pos + 5u64, available: n }
+        }
+        if bytes[pos] != IPTC_TAG_MARKER {
+            fail .InvalidIptcRecord { at: pos }
+        }
+        let record: u8 = bytes[pos + 1u64]
+        let dataset: u8 = bytes[pos + 2u64]
+        let len_field: u16 = std.bytes.load_u16_be(bytes, pos + 3u64)
+
+        let data_start: u64 = pos + 5u64
+        let data_len: u64 = if (len_field & 0x8000u16) == 0u16 {
+            len_field.to_u64()
+        } else {
+            // IPTC IIM v4 §1.5 Extended DataSet Tag: lower 15 bits give the byte count of the big-endian length.
+            let ext_bytes: u64 = (len_field & 0x7FFFu16).to_u64()
+            if ext_bytes == 0u64 || ext_bytes > 4u64 {
+                fail .InvalidIptcRecord { at: pos + 3u64 }
+            }
+            if n - data_start < ext_bytes {
+                fail .TruncatedInput { needed: data_start + ext_bytes, available: n }
+            }
+            let acc: u64 = 0u64
+            for k in 0u64..ext_bytes {
+                acc = (acc << 8u64) | bytes[data_start + k].to_u64()
+            }
+            data_start += ext_bytes
+            acc
+        }
+
+        if data_len > n - data_start {
+            fail .TruncatedInput { needed: data_start + data_len, available: n }
+        }
+        let data_end: u64 = data_start + data_len
+        let slice: [u8] = bytes[data_start..data_end]
+
+        let raw_copy: Vec<u8> = Vec.with_capacity<u8>(data_len)
+        for i in 0u64..data_len { raw_copy.push(slice[i]) }
+        meta.raw_datasets.push(IptcDataset { record, dataset, data: raw_copy })
+
+        if record == IPTC_RECORD_APPLICATION {
+            let txt: str = decode_iptc_text(slice)
+            match dataset {
+                5u8 => meta.object_name = .Some(txt),
+                25u8 => meta.keywords.push(txt),
+                55u8 => meta.date_created = .Some(txt),
+                60u8 => meta.time_created = .Some(txt),
+                80u8 => meta.byline = .Some(txt),
+                85u8 => meta.byline_title = .Some(txt),
+                90u8 => meta.city = .Some(txt),
+                95u8 => meta.province_state = .Some(txt),
+                100u8 => meta.country_code = .Some(txt),
+                101u8 => meta.country = .Some(txt),
+                105u8 => meta.headline = .Some(txt),
+                110u8 => meta.credit = .Some(txt),
+                115u8 => meta.source = .Some(txt),
+                116u8 => meta.copyright_notice = .Some(txt),
+                120u8 => meta.caption_abstract = .Some(txt),
+                122u8 => meta.writer_editor = .Some(txt),
+                _ => (),
+            }
+        }
+
+        count += 1u64
+        pos = data_end
+    }
+
+    meta
+}
+
+/// Append a single IPTC IIM dataset record to `out`, automatically using the Extended DataSet
+/// length format when `data.len() > 32767`.
+pub fn push_iptc_dataset(mut out: std.bytes.Bytes, record: u8, dataset: u8, data: [u8]) {
+    out.push_byte(IPTC_TAG_MARKER)
+    out.push_byte(record)
+    out.push_byte(dataset)
+    let len: u64 = data.len()
+    if len <= 32767u64 {
+        out.push_u16_be(len.to_u16())
+    } else {
+        // Extended length with 4-byte big-endian size (0x8004).
+        out.push_u16_be(0x8004u16)
+        out.push_u32_be(len.to_u32())
+    }
+    out.push_bytes(data)
+}
+
+priv fn push_iptc_opt_str(mut out: std.bytes.Bytes, dataset: u8, opt: Option<str>) {
+    if opt is .Some(s) {
+        push_iptc_dataset(mut out, IPTC_RECORD_APPLICATION, dataset, s)
+    }
+}
+
+/// Serialize structured Record 2 fields of `meta` into a binary IPTC IIM v4 byte stream.
+pub fn encode_iptc(meta: IptcMetadata) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    push_iptc_opt_str(mut out, IPTC_DS_OBJECT_NAME, meta.object_name)
+    for i in 0u64..meta.keywords.len() {
+        push_iptc_dataset(mut out, IPTC_RECORD_APPLICATION, IPTC_DS_KEYWORDS, meta.keywords[i])
+    }
+    push_iptc_opt_str(mut out, IPTC_DS_DATE_CREATED, meta.date_created)
+    push_iptc_opt_str(mut out, IPTC_DS_TIME_CREATED, meta.time_created)
+    push_iptc_opt_str(mut out, IPTC_DS_BYLINE, meta.byline)
+    push_iptc_opt_str(mut out, IPTC_DS_BYLINE_TITLE, meta.byline_title)
+    push_iptc_opt_str(mut out, IPTC_DS_CITY, meta.city)
+    push_iptc_opt_str(mut out, IPTC_DS_PROVINCE_STATE, meta.province_state)
+    push_iptc_opt_str(mut out, IPTC_DS_COUNTRY_CODE, meta.country_code)
+    push_iptc_opt_str(mut out, IPTC_DS_COUNTRY, meta.country)
+    push_iptc_opt_str(mut out, IPTC_DS_HEADLINE, meta.headline)
+    push_iptc_opt_str(mut out, IPTC_DS_CREDIT, meta.credit)
+    push_iptc_opt_str(mut out, IPTC_DS_SOURCE, meta.source)
+    push_iptc_opt_str(mut out, IPTC_DS_COPYRIGHT_NOTICE, meta.copyright_notice)
+    push_iptc_opt_str(mut out, IPTC_DS_CAPTION_ABSTRACT, meta.caption_abstract)
+    push_iptc_opt_str(mut out, IPTC_DS_WRITER_EDITOR, meta.writer_editor)
+    out.into_vec()
+}
+
+/// Wrap raw IPTC IIM bytes inside a JPEG `APP13` (`0xFFED`) `"Photoshop 3.0\0"` segment
+/// carrying an `8BIM` Image Resource block with ID `0x0404` (IPTC-NAA).
+/// Fails with `InvalidWriteValue` if the segment exceeds the 65,535-byte JPEG marker limit.
+pub fn wrap_jpeg_iptc_app13(iptc_bytes: [u8]) -> Vec<u8> fails { ExifError } {
+    let pad: u64 = iptc_bytes.len() & 1u64
+    // 2B seg_len + 14B "Photoshop 3.0\0" + 4B "8BIM" + 2B 0x0404 + 2B empty Pascal name + 4B size + data + pad
+    let seg_len_u64: u64 = 2u64 + 14u64 + 12u64 + iptc_bytes.len() + pad
+    if seg_len_u64 > 65535u64 {
+        fail .InvalidWriteValue { tag: 0x0404u16 }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(seg_len_u64 + 2u64)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xEDu8)
+    out.push_u16_be(seg_len_u64.to_u16())
+    out.push_str("Photoshop 3.0")
+    out.push_byte(0x00u8)
+    out.push_str("8BIM")
+    out.push_u16_be(0x0404u16)
+    // Empty Pascal string (length = 0) padded to even 2 bytes.
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    out.push_u32_be(iptc_bytes.len().to_u32())
+    out.push_bytes(iptc_bytes)
+    if pad == 1u64 {
+        out.push_byte(0x00u8)
+    }
+    out.into_vec()
+}

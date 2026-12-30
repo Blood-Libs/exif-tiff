@@ -1,0 +1,164 @@
+/// IPTC IIM v4 unit tests covering standard and extended dataset lengths, Record 2 editorial
+/// fields, repeatable keywords, ISO-8859-1 fallback decoding, Photoshop 3.0 `8BIM` resource
+/// scanning (with odd/even Pascal names and preceding resources), and malformed record rejection.
+namespace exif_tiff
+
+test "iptc: all Record 2 editorial fields and repeatable keywords roundtrip directly and via JPEG APP13" {
+    let m: IptcMetadata = IptcMetadata.new()
+    m.object_name = .Some("Copacabana Dawn")
+    m.keywords.push("rio")
+    m.keywords.push("beach")
+    m.keywords.push("sunrise")
+    m.date_created = .Some("20261230")
+    m.time_created = .Some("061500-0300")
+    m.byline = .Some("Leonardo Alonso")
+    m.byline_title = .Some("Staff Photographer")
+    m.city = .Some("Rio de Janeiro")
+    m.province_state = .Some("RJ")
+    m.country_code = .Some("BRA")
+    m.country = .Some("Brazil")
+    m.headline = .Some("Golden hour over Copacabana Beach")
+    m.credit = .Some("Blood Press")
+    m.source = .Some("Independent")
+    m.copyright_notice = .Some("Copyright 2026 Leonardo Alonso")
+    m.caption_abstract = .Some("Early morning light illuminating Sugarloaf Mountain and Copacabana.")
+    m.writer_editor = .Some("Desk A")
+
+    let wire: Vec<u8> = encode_iptc(m)
+    let parsed: IptcMetadata = parse_iptc(wire.view_of())?
+
+    assert parsed.object_name == m.object_name
+    assert parsed.keywords == m.keywords
+    assert parsed.date_created == m.date_created
+    assert parsed.time_created == m.time_created
+    assert parsed.byline == m.byline
+    assert parsed.byline_title == m.byline_title
+    assert parsed.city == m.city
+    assert parsed.province_state == m.province_state
+    assert parsed.country_code == m.country_code
+    assert parsed.country == m.country
+    assert parsed.headline == m.headline
+    assert parsed.credit == m.credit
+    assert parsed.source == m.source
+    assert parsed.copyright_notice == m.copyright_notice
+    assert parsed.caption_abstract == m.caption_abstract
+    assert parsed.writer_editor == m.writer_editor
+    assert parsed.raw_datasets.len() == 18u64
+
+    // Embed in JPEG APP13 and extract end-to-end via parse_metadata
+    let jpeg: Vec<u8> = build_synthetic_jpeg([], wire.view_of(), false, false)?
+    let meta: ImageMetadata = parse_metadata(jpeg.view_of())?
+    let .Some(got) = meta.iptc else { assert false; return }
+    assert got.headline == m.headline
+    assert got.keywords == m.keywords
+    assert got.caption_abstract == m.caption_abstract
+
+    // Export to JSON and validate JSON structure
+    let js: str = to_json(meta)
+    let root: std.json.Value = std.json.Value.parse(js)?
+    assert root.is_object()
+}
+
+test "iptc: Photoshop APP13 8BIM walker handles preceding resources, non-empty Pascal names, and odd padding" {
+    let inner: IptcMetadata = IptcMetadata.new()
+    inner.headline = .Some("After Other 8BIM")
+    inner.keywords.push("photojournalism")
+    let iptc_raw: Vec<u8> = encode_iptc(inner)
+
+    let app13: std.bytes.Bytes = std.bytes.Bytes.new()
+    app13.push_str("Photoshop 3.0")
+    app13.push_byte(0u8)
+
+    // Resource 1: ID 0x040C (thumbnail info), Pascal name "ABC" (len=3 => 1+3=4 bytes, already even), odd data len=3 (+1 pad)
+    app13.push_str("8BIM")
+    app13.push_u16_be(0x040Cu16)
+    app13.push_byte(3u8)
+    app13.push_str("ABC")
+    app13.push_u32_be(3u32)
+    app13.push_bytes([1u8, 2u8, 3u8, 0u8])
+
+    // Resource 2: ID 0x040A (copyright flag), Pascal name "XY" (len=2 => 1+2=3 => +1 pad byte = 4), even data len=2
+    app13.push_str("8BIM")
+    app13.push_u16_be(0x040Au16)
+    app13.push_byte(2u8)
+    app13.push_str("XY")
+    app13.push_byte(0u8)
+    app13.push_u32_be(2u32)
+    app13.push_bytes([0u8, 1u8])
+
+    // Resource 3: ID 0x0404 (IPTC-NAA) with Pascal name "IPTC" (len=4 => 1+4=5 => +1 pad = 6)
+    app13.push_str("8BIM")
+    app13.push_u16_be(0x0404u16)
+    app13.push_byte(4u8)
+    app13.push_str("IPTC")
+    app13.push_byte(0u8)
+    app13.push_u32_be(iptc_raw.len().to_u32())
+    app13.push_bytes(iptc_raw.view_of())
+
+    let sp: Span = find_iptc_in_app13_payload(app13.view_of())?
+    let slice: [u8] = sp.slice(app13.view_of())?
+    let parsed: IptcMetadata = parse_iptc(slice)?
+    assert parsed.headline == .Some("After Other 8BIM")
+    assert parsed.keywords.len() == 1u64
+    assert parsed.keywords[0u64] == "photojournalism"
+}
+
+test "iptc: Extended DataSet Tag (bit 0x8000) with 2-byte and 4-byte length prefixes and Latin-1 fallback" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Extended dataset with 2-byte length (0x8002) carrying 20-byte caption
+    let cap: str = "Extended IPTC Record"
+    b.push_bytes([0x1Cu8, 2u8, 120u8])
+    b.push_u16_be(0x8002u16)
+    b.push_u16_be(cap.len().to_u16())
+    b.push_str(cap)
+
+    // Extended dataset with 4-byte length (0x8004) carrying Latin-1 "S\xE3o Paulo" -> "São Paulo"
+    b.push_bytes([0x1Cu8, 2u8, 90u8])
+    b.push_u16_be(0x8004u16)
+    b.push_u32_be(9u32)
+    b.push_bytes([0x53u8, 0xE3u8, 0x6Fu8, 0x20u8, 0x50u8, 0x61u8, 0x75u8, 0x6Cu8, 0x6Fu8])
+
+    let parsed: IptcMetadata = parse_iptc(b.view_of())?
+    assert parsed.caption_abstract == .Some("Extended IPTC Record")
+    assert parsed.city == .Some("São Paulo")
+}
+
+test "iptc: rejects malformed tag markers, invalid extended length widths, and truncated datasets" {
+    // Missing 0x1C marker
+    let bad_marker: [u8; 6] = [0x00u8, 2u8, 5u8, 0u8, 1u8, 0x41u8]
+    assert (try parse_iptc(bad_marker)) == .Err(.InvalidIptcRecord { at: 0u64 })
+
+    // Extended count = 0 (0x8000)
+    let bad_ext0: [u8; 6] = [0x1Cu8, 2u8, 5u8, 0x80u8, 0x00u8, 0x41u8]
+    assert (try parse_iptc(bad_ext0)) == .Err(.InvalidIptcRecord { at: 3u64 })
+
+    // Extended count = 5 (0x8005 > 4 bytes)
+    let bad_ext5: [u8; 10] = [0x1Cu8, 2u8, 5u8, 0x80u8, 0x05u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try parse_iptc(bad_ext5)) == .Err(.InvalidIptcRecord { at: 3u64 })
+
+    // Truncated payload
+    let trunc: [u8; 7] = [0x1Cu8, 2u8, 5u8, 0u8, 10u8, 0x41u8, 0x42u8]
+    assert (try parse_iptc(trunc)).is_err()
+}
+
+test "iptc: large >32767 byte dataset auto-encodes as Extended DataSet Tag (0x8004) and roundtrips cleanly alongside Record 1" {
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33000u64)
+    for i in 0u64..33000u64 {
+        big.push_byte((65u64 + (i % 26u64)).to_u8())
+    }
+    let big_str: str = big.to_str()?
+
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33100u64)
+    // Record 1 Dataset 90 (Coded Character Set: ESC % G = UTF-8)
+    push_iptc_dataset(mut raw, 1u8, 90u8, [0x1Bu8, 0x25u8, 0x47u8])
+    // Record 2 Dataset 120 (CaptionAbstract) with 33,000 bytes -> triggers Extended 0x8004 tag!
+    push_iptc_dataset(mut raw, IPTC_RECORD_APPLICATION, IPTC_DS_CAPTION_ABSTRACT, big_str)
+
+    let wire: Vec<u8> = raw.into_vec()
+    let parsed: IptcMetadata = parse_iptc(wire.view_of())?
+    assert parsed.raw_datasets.len() == 2u64
+    assert parsed.raw_datasets[0u64].record == 1u8 && parsed.raw_datasets[0u64].dataset == 90u8
+    assert parsed.caption_abstract == .Some(big_str)
+}
+

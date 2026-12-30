@@ -1,0 +1,286 @@
+/// GPS WGS84 DMS <-> Decimal conversion and EXIF GPS IFD (`0x0000..=0x001F`) extractor/writer.
+namespace exif_tiff
+
+/// Structured WGS84 GPS metadata extracted from an EXIF `GPSIFD`.
+@derive(Eq, Show)
+pub struct GpsInfo {
+    /// WGS84 latitude in decimal degrees (`[-90.0, 90.0]`; negative = South).
+    pub latitude: f64,
+    /// WGS84 longitude in decimal degrees (`[-180.0, 180.0]`; negative = West).
+    pub longitude: f64,
+    /// Altitude in meters relative to sea level (`GPSAltitude` signed via `GPSAltitudeRef`: `0` above, `1` below).
+    pub altitude_m: Option<f64>,
+    /// UTC timestamp formatted as `"HH:MM:SS"` (or `"HH:MM:SS.fff"` when fractional seconds exist).
+    pub timestamp_utc: Option<str>,
+    /// UTC date stamp (`"YYYY:MM:DD"`, from `GPSDateStamp`).
+    pub datestamp: Option<str>,
+    /// Receiver speed magnitude (`GPSSpeed`).
+    pub speed: Option<f64>,
+    /// Speed reference unit (`"K"` km/h, `"M"` mph, `"N"` knots, from `GPSSpeedRef`).
+    pub speed_ref: Option<str>,
+    /// Image compass heading in degrees `0.0..360.0` (`GPSImgDirection`).
+    pub img_direction: Option<f64>,
+    /// Compass heading reference (`"T"` true north, `"M"` magnetic north, from `GPSImgDirectionRef`).
+    pub img_direction_ref: Option<str>,
+}
+
+/// Convert three unsigned EXIF DMS `Rational` components `[degrees, minutes, seconds]`
+/// plus hemisphere sign (`is_negative`: `true` for `'S'` or `'W'`) into signed decimal degrees.
+/// Fails with `InvalidGpsCoordinate` if any denominator is `0` or any component is non-finite.
+pub fn dms_to_decimal(deg: Rational, min: Rational, sec: Rational, is_negative: bool) -> f64 fails { ExifError } {
+    let .Some(d) = deg.to_f64() else { fail .InvalidGpsCoordinate }
+    let .Some(m) = min.to_f64() else { fail .InvalidGpsCoordinate }
+    let .Some(s) = sec.to_f64() else { fail .InvalidGpsCoordinate }
+    let mag: f64 = d + (m / 60.0) + (s / 3600.0)
+    if !std.f64.is_finite(mag) {
+        fail .InvalidGpsCoordinate
+    }
+    if is_negative { -mag } else { mag }
+}
+
+/// Convert a signed decimal degree coordinate into EXIF DMS `(degrees, minutes, seconds, is_negative)`
+/// using exact `1 / 10_000` second resolution (`<= 1.4e-8` degree max rounding error, never producing `60` seconds).
+pub fn decimal_to_dms(decimal: f64) -> (Rational, Rational, Rational, bool) fails { ExifError } {
+    if !std.f64.is_finite(decimal) {
+        fail .InvalidGpsCoordinate
+    }
+    let is_neg: bool = decimal < 0.0
+    let abs_deg: f64 = std.f64.abs(decimal)
+    if abs_deg > 360.0 {
+        fail .InvalidGpsCoordinate
+    }
+    // 1 degree = 3600 seconds = 36_000_000 ten-thousandths of a second.
+    let total_ticks: u64 = (abs_deg * 36_000_000.0 + 0.5).to_u64()
+    let deg: u32 = (total_ticks / 36_000_000u64).to_u32()
+    let rem1: u64 = total_ticks % 36_000_000u64
+    let min: u32 = (rem1 / 600_000u64).to_u32()
+    let sec_ticks: u32 = (rem1 % 600_000u64).to_u32()
+    (
+        Rational { num: deg, den: 1u32 },
+        Rational { num: min, den: 1u32 },
+        Rational { num: sec_ticks, den: 10_000u32 },
+        is_neg,
+    )
+}
+
+priv fn push_two_digits(mut b: std.bytes.Bytes, v: u64) {
+    let clamped: u64 = if v > 99u64 { 99u64 } else { v }
+    b.push_byte((48u64 + (clamped / 10u64)).to_u8())
+    b.push_byte((48u64 + (clamped % 10u64)).to_u8())
+}
+
+priv fn format_gps_timestamp(hms: Vec<Rational>) -> Option<str> {
+    if hms.len() < 3u64 {
+        return .None
+    }
+    let .Some(hf) = hms[0u64].to_f64() else { return .None }
+    let .Some(mf) = hms[1u64].to_f64() else { return .None }
+    let .Some(sf) = hms[2u64].to_f64() else { return .None }
+    if !std.f64.is_finite(hf) || !std.f64.is_finite(mf) || !std.f64.is_finite(sf) {
+        return .None
+    }
+    if hf < 0.0 || hf >= 24.0 || mf < 0.0 || mf >= 60.0 || sf < 0.0 || sf >= 61.0 {
+        return .None
+    }
+    let h: u64 = hf.to_u64()
+    let m: u64 = mf.to_u64()
+    let total_ms: u64 = (sf * 1000.0 + 0.5).to_u64()
+    let sec_whole: u64 = total_ms / 1000u64
+    let sec_ms: u64 = total_ms % 1000u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    push_two_digits(mut b, h)
+    b.push_byte(58u8) // ':'
+    push_two_digits(mut b, m)
+    b.push_byte(58u8) // ':'
+    push_two_digits(mut b, sec_whole)
+    if sec_ms > 0u64 {
+        b.push_byte(46u8) // '.'
+        b.push_byte((48u64 + (sec_ms / 100u64)).to_u8())
+        b.push_byte((48u64 + ((sec_ms / 10u64) % 10u64)).to_u8())
+        b.push_byte((48u64 + (sec_ms % 10u64)).to_u8())
+    }
+    .Some(b.to_str() ?? "00:00:00")
+}
+
+priv fn parse_hemisphere(ref_opt: Option<str>, pos_ch: u8, neg_ch: u8) -> bool fails { ExifError } {
+    let .Some(s) = ref_opt else {
+        // Default positive hemisphere when ref tag is omitted by minimal writers.
+        return false
+    }
+    let b: [u8] = s
+    if b.len() == 0u64 {
+        fail .InvalidGpsCoordinate
+    }
+    let c: u8 = b[0u64]
+    // Accept both uppercase and lowercase ('N'/'n', 'S'/'s', 'E'/'e', 'W'/'w').
+    if c == pos_ch || c == pos_ch + 32u8 {
+        return false
+    }
+    if c == neg_ch || c == neg_ch + 32u8 {
+        return true
+    }
+    fail .InvalidGpsCoordinate
+}
+
+/// Extract WGS84 `GpsInfo` from the `GpsIfd` entries of `exif`.
+/// Returns `.None` when no latitude/longitude tags are present.
+/// Fails with `InvalidGpsCoordinate` if GPS coordinates are present but malformed,
+/// have a zero denominator, use an invalid hemisphere ref, or fall outside `[-90, 90]` / `[-180, 180]`.
+pub fn extract_gps(exif: TiffExif) -> Option<GpsInfo> fails { ExifError } {
+    let lat_entry: Option<IfdEntry> = exif.find(.GpsIfd, TAG_GPS_LATITUDE)
+    let lon_entry: Option<IfdEntry> = exif.find(.GpsIfd, TAG_GPS_LONGITUDE)
+
+    if lat_entry.is_none() && lon_entry.is_none() {
+        return .None
+    }
+    let .Some(lat_e) = lat_entry else { fail .InvalidGpsCoordinate }
+    let .Some(lon_e) = lon_entry else { fail .InvalidGpsCoordinate }
+
+    let lat_rats: Vec<Rational> = match lat_e.value {
+        .Rational(xs) => xs,
+        _ => fail .InvalidGpsCoordinate,
+    }
+    let lon_rats: Vec<Rational> = match lon_e.value {
+        .Rational(xs) => xs,
+        _ => fail .InvalidGpsCoordinate,
+    }
+    if lat_rats.len() < 3u64 || lon_rats.len() < 3u64 {
+        fail .InvalidGpsCoordinate
+    }
+
+    let lat_neg: bool = parse_hemisphere(exif.get_str(.GpsIfd, TAG_GPS_LATITUDE_REF), 0x4Eu8, 0x53u8)? // 'N', 'S'
+    let lon_neg: bool = parse_hemisphere(exif.get_str(.GpsIfd, TAG_GPS_LONGITUDE_REF), 0x45u8, 0x57u8)? // 'E', 'W'
+
+    let latitude: f64 = dms_to_decimal(lat_rats[0u64], lat_rats[1u64], lat_rats[2u64], lat_neg)?
+    let longitude: f64 = dms_to_decimal(lon_rats[0u64], lon_rats[1u64], lon_rats[2u64], lon_neg)?
+
+    if latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0 {
+        fail .InvalidGpsCoordinate
+    }
+
+    let altitude_m: Option<f64> = if exif.get_rational(.GpsIfd, TAG_GPS_ALTITUDE) is .Some(alt_r) {
+        if alt_r.to_f64() is .Some(alt_v) {
+            let below: bool = match exif.get_u16(.GpsIfd, TAG_GPS_ALTITUDE_REF) {
+                .Some(1u16) => true,
+                _ => false,
+            }
+            .Some(if below { -alt_v } else { alt_v })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let timestamp_utc: Option<str> = if exif.find(.GpsIfd, TAG_GPS_TIME_STAMP) is .Some(ts_e) {
+        match ts_e.value {
+            .Rational(hms) => format_gps_timestamp(hms),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    let datestamp: Option<str> = exif.get_str(.GpsIfd, TAG_GPS_DATE_STAMP)
+    let speed: Option<f64> = exif.get_f64(.GpsIfd, TAG_GPS_SPEED)
+    let speed_ref: Option<str> = exif.get_str(.GpsIfd, TAG_GPS_SPEED_REF)
+    let img_direction: Option<f64> = exif.get_f64(.GpsIfd, TAG_GPS_IMG_DIRECTION)
+    let img_direction_ref: Option<str> = exif.get_str(.GpsIfd, TAG_GPS_IMG_DIRECTION_REF)
+
+    .Some(GpsInfo {
+        latitude,
+        longitude,
+        altitude_m,
+        timestamp_utc,
+        datestamp,
+        speed,
+        speed_ref,
+        img_direction,
+        img_direction_ref,
+    })
+}
+
+priv fn parse_two_ascii_digits(b: [u8], at: u64) -> Option<u32> {
+    if b.len() < at || b.len() - at < 2u64 { return .None }
+    let d0: u8 = b[at]
+    let d1: u8 = b[at + 1u64]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 { return .None }
+    .Some((d0 - 48u8).to_u32() * 10u32 + (d1 - 48u8).to_u32())
+}
+
+/// Append standard EXIF 2.32 `GpsIfd` tags encoding `gps` into `exif`.
+/// Validates WGS84 latitude `[-90, 90]` and longitude `[-180, 180]`.
+pub fn append_gps_to_exif(gps: GpsInfo, mut exif: TiffExif) fails { ExifError } {
+    if !std.f64.is_finite(gps.latitude) || !std.f64.is_finite(gps.longitude) {
+        fail .InvalidGpsCoordinate
+    }
+    if gps.latitude < -90.0 || gps.latitude > 90.0 || gps.longitude < -180.0 || gps.longitude > 180.0 {
+        fail .InvalidGpsCoordinate
+    }
+
+    let (lat_d, lat_m, lat_s, lat_neg): (Rational, Rational, Rational, bool) = decimal_to_dms(gps.latitude)?
+    let (lon_d, lon_m, lon_s, lon_neg): (Rational, Rational, Rational, bool) = decimal_to_dms(gps.longitude)?
+
+    exif.push(.GpsIfd, TAG_GPS_VERSION_ID, .Byte([2u8, 3u8, 0u8, 0u8]))
+    exif.push(.GpsIfd, TAG_GPS_LATITUDE_REF, .Ascii([if lat_neg { "S" } else { "N" }]))
+    exif.push(.GpsIfd, TAG_GPS_LATITUDE, .Rational([lat_d, lat_m, lat_s]))
+    exif.push(.GpsIfd, TAG_GPS_LONGITUDE_REF, .Ascii([if lon_neg { "W" } else { "E" }]))
+    exif.push(.GpsIfd, TAG_GPS_LONGITUDE, .Rational([lon_d, lon_m, lon_s]))
+
+    if gps.altitude_m is .Some(alt) {
+        if std.f64.is_finite(alt) {
+            let below: bool = alt < 0.0
+            let mag: f64 = std.f64.abs(alt)
+            let scaled: u64 = (mag * 1000.0 + 0.5).to_u64()
+            if scaled <= std.u32.MAX.to_u64() {
+                exif.push(.GpsIfd, TAG_GPS_ALTITUDE_REF, .Byte([if below { 1u8 } else { 0u8 }]))
+                exif.push(.GpsIfd, TAG_GPS_ALTITUDE, .Rational([Rational { num: scaled.to_u32(), den: 1000u32 }]))
+            }
+        }
+    }
+
+    if gps.timestamp_utc is .Some(ts) {
+        let tb: [u8] = ts
+        if tb.len() >= 8u64 && tb[2u64] == 58u8 && tb[5u64] == 58u8 {
+            if parse_two_ascii_digits(tb, 0u64) is .Some(hh) {
+                if parse_two_ascii_digits(tb, 3u64) is .Some(mm) {
+                    if parse_two_ascii_digits(tb, 6u64) is .Some(ss) {
+                        if hh < 24u32 && mm < 60u32 && ss <= 60u32 {
+                            exif.push(.GpsIfd, TAG_GPS_TIME_STAMP, .Rational([
+                                Rational { num: hh, den: 1u32 },
+                                Rational { num: mm, den: 1u32 },
+                                Rational { num: ss, den: 1u32 },
+                            ]))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if gps.datestamp is .Some(ds) {
+        exif.push(.GpsIfd, TAG_GPS_DATE_STAMP, .Ascii([ds.clone()]))
+    }
+    if gps.speed_ref is .Some(sr) {
+        exif.push(.GpsIfd, TAG_GPS_SPEED_REF, .Ascii([sr.clone()]))
+    }
+    if gps.speed is .Some(sp) {
+        if std.f64.is_finite(sp) && sp >= 0.0 {
+            let scaled: u64 = (sp * 1000.0 + 0.5).to_u64()
+            if scaled <= std.u32.MAX.to_u64() {
+                exif.push(.GpsIfd, TAG_GPS_SPEED, .Rational([Rational { num: scaled.to_u32(), den: 1000u32 }]))
+            }
+        }
+    }
+    if gps.img_direction_ref is .Some(dr) {
+        exif.push(.GpsIfd, TAG_GPS_IMG_DIRECTION_REF, .Ascii([dr.clone()]))
+    }
+    if gps.img_direction is .Some(dir) {
+        if std.f64.is_finite(dir) && dir >= 0.0 && dir <= 360.0 {
+            let scaled: u64 = (dir * 1000.0 + 0.5).to_u64()
+            if scaled <= std.u32.MAX.to_u64() {
+                exif.push(.GpsIfd, TAG_GPS_IMG_DIRECTION, .Rational([Rational { num: scaled.to_u32(), den: 1000u32 }]))
+            }
+        }
+    }
+}

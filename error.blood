@@ -1,0 +1,74 @@
+/// Error types for container probing, TIFF 6.0 / EXIF 2.32 IFD decoding/encoding,
+/// GPS WGS84 conversion, IPTC IIM v4 parsing, and JPEG metadata stripping.
+namespace exif_tiff
+
+/// Errors returned while probing, parsing, validating, stripping, or encoding image metadata.
+@derive(Copy, Eq, Show)
+pub enum ExifError {
+    /// Input buffer is empty.
+    Empty,
+    /// Input does not match any supported container signature (JPEG, TIFF, PNG, WebP).
+    UnsupportedContainer,
+    /// Container is structurally valid but contains no EXIF metadata payload.
+    ExifNotFound,
+    /// Container is structurally valid but contains no IPTC IIM metadata payload.
+    IptcNotFound,
+    /// Container is structurally valid but contains no XMP metadata payload.
+    XmpNotFound,
+    /// Input buffer ended before `needed` bytes were available (`available` found).
+    TruncatedInput { pub needed: u64, pub available: u64 },
+    /// Malformed container structure (JPEG marker/length, PNG chunk, WebP RIFF/sub-chunk, APP13 8BIM) at byte `at`.
+    InvalidContainer { pub at: u64 },
+    /// TIFF byte-order mark at offset `at` is neither `"II"` (`0x4949`) nor `"MM"` (`0x4D4D`).
+    InvalidByteOrder { pub at: u64 },
+    /// TIFF header magic number is not `42` (`0x002A`).
+    InvalidTiffMagic { pub found: u16 },
+    /// IFD table offset `offset` points outside the TIFF block or inside the 8-byte header.
+    InvalidIfdOffset { pub offset: u64 },
+    /// Circular IFD pointer chain or sub-IFD cycle detected at TIFF offset `offset`.
+    IfdCycleDetected { pub offset: u64 },
+    /// Number of IFDs visited exceeded the configured anti-DoS `limit`.
+    IfdLimitExceeded { pub limit: u64 },
+    /// Cumulative number of IFD entries exceeded the configured anti-DoS `limit`.
+    EntryLimitExceeded { pub limit: u64 },
+    /// IFD entry `tag` uses an unrecognized TIFF/EXIF field type code `type_code`.
+    UnknownFieldType { pub tag: u16, pub type_code: u16 },
+    /// IFD entry `tag` value range (`offset..offset+size`) falls outside the TIFF block.
+    ValueOutOfBounds { pub tag: u16, pub offset: u64, pub size: u64 },
+    /// IFD entry `tag` byte length calculation overflowed or exceeded the per-tag limit.
+    SizeOverflow { pub tag: u16 },
+    /// GPS coordinates are malformed, have zero denominator, invalid hemisphere ref, or fall outside WGS84 bounds.
+    InvalidGpsCoordinate,
+    /// EXIF Orientation value is outside the valid range `1..=8`.
+    InvalidOrientation { pub value: u16 },
+    /// Malformed IPTC IIM v4 dataset record at byte offset `at`.
+    InvalidIptcRecord { pub at: u64 },
+    /// Value supplied to the TIFF/EXIF or JPEG writer cannot be encoded within format limits.
+    InvalidWriteValue { pub tag: u16 },
+}
+
+/// Format an `ExifError` as a human-readable diagnostic message.
+pub fn ExifError.format(e: ExifError) -> str {
+    match e {
+        .Empty => "input buffer is empty",
+        .UnsupportedContainer => "unsupported or unrecognized image container format",
+        .ExifNotFound => "EXIF metadata payload not found in container",
+        .IptcNotFound => "IPTC IIM metadata payload not found in container",
+        .XmpNotFound => "XMP metadata payload not found in container",
+        .TruncatedInput { needed, available } => "truncated input: needed ${needed} bytes, only ${available} available",
+        .InvalidContainer { at } => "malformed image container structure at byte offset ${at}",
+        .InvalidByteOrder { at } => "invalid TIFF byte-order mark at byte offset ${at} (expected 'II' or 'MM')",
+        .InvalidTiffMagic { found } => "invalid TIFF magic number: expected 42 (0x002A), found ${found}",
+        .InvalidIfdOffset { offset } => "IFD offset ${offset} is out of bounds or inside the TIFF header",
+        .IfdCycleDetected { offset } => "circular IFD offset cycle detected at TIFF offset ${offset}",
+        .IfdLimitExceeded { limit } => "IFD count exceeded anti-DoS limit of ${limit}",
+        .EntryLimitExceeded { limit } => "IFD entry count exceeded anti-DoS limit of ${limit}",
+        .UnknownFieldType { tag, type_code } => "unknown TIFF field type ${type_code} for tag ${tag}",
+        .ValueOutOfBounds { tag, offset, size } => "value for tag ${tag} (${size} bytes at offset ${offset}) exceeds TIFF bounds",
+        .SizeOverflow { tag } => "byte size overflow or limit exceeded for tag ${tag}",
+        .InvalidGpsCoordinate => "invalid GPS WGS84 coordinate, denominator, or hemisphere reference",
+        .InvalidOrientation { value } => "invalid EXIF orientation ${value} (expected 1..=8)",
+        .InvalidIptcRecord { at } => "malformed IPTC IIM record at byte offset ${at}",
+        .InvalidWriteValue { tag } => "value for tag ${tag} exceeds encodable TIFF/JPEG segment limits",
+    }
+}

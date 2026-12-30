@@ -1,0 +1,611 @@
+/// High-level EXIF/TIFF/IPTC metadata extraction (`parse_exif`, `parse_metadata`),
+/// `Orientation` (1..=8), `CameraSummary`, and RFC 8259 JSON export (`to_json`) via `std.json.Writer`.
+namespace exif_tiff
+
+/// EXIF / TIFF `Orientation` tag (`0x0112`, values `1..=8`).
+///
+/// Transformation needed to display the raw pixel grid upright:
+/// - `1` (`Normal`): 0° CW, not mirrored
+/// - `2` (`FlipH`): 0° CW, mirrored horizontally
+/// - `3` (`Rotate180`): 180° CW, not mirrored
+/// - `4` (`FlipV`): 180° CW, mirrored horizontally (equivalent to vertical flip)
+/// - `5` (`Transpose`): mirrored horizontally then rotated 270° CW (swaps width & height)
+/// - `6` (`Rotate90CW`): 90° CW, not mirrored (swaps width & height)
+/// - `7` (`Transverse`): mirrored horizontally then rotated 90° CW (swaps width & height)
+/// - `8` (`Rotate270CW`): 270° CW, not mirrored (swaps width & height)
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    /// 1: Horizontal (normal).
+    Normal,
+    /// 2: Mirror horizontal.
+    FlipH,
+    /// 3: Rotate 180°.
+    Rotate180,
+    /// 4: Mirror vertical.
+    FlipV,
+    /// 5: Mirror horizontal and rotate 270° CW (transpose across main diagonal).
+    Transpose,
+    /// 6: Rotate 90° CW.
+    Rotate90CW,
+    /// 7: Mirror horizontal and rotate 90° CW (transverse across anti-diagonal).
+    Transverse,
+    /// 8: Rotate 270° CW.
+    Rotate270CW,
+}
+
+/// Decode an EXIF orientation code (`1..=8`).
+pub fn Orientation.from_code(code: u16) -> Option<Orientation> {
+    match code {
+        1u16 => .Some(.Normal),
+        2u16 => .Some(.FlipH),
+        3u16 => .Some(.Rotate180),
+        4u16 => .Some(.FlipV),
+        5u16 => .Some(.Transpose),
+        6u16 => .Some(.Rotate90CW),
+        7u16 => .Some(.Transverse),
+        8u16 => .Some(.Rotate270CW),
+        _ => .None,
+    }
+}
+
+/// Encode an `Orientation` back to its EXIF code (`1..=8`).
+pub fn Orientation.to_code(o: Orientation) -> u16 {
+    match o {
+        .Normal => 1u16,
+        .FlipH => 2u16,
+        .Rotate180 => 3u16,
+        .FlipV => 4u16,
+        .Transpose => 5u16,
+        .Rotate90CW => 6u16,
+        .Transverse => 7u16,
+        .Rotate270CW => 8u16,
+    }
+}
+
+/// Clockwise rotation in degrees (`0`, `90`, `180`, or `270`) to orient pixels upright
+/// (applied after horizontal mirroring when `is_mirrored()` is `true`).
+pub fn Orientation.rotation_degrees(o: Orientation) -> u16 {
+    match o {
+        .Normal => 0u16,
+        .FlipH => 0u16,
+        .Rotate180 => 180u16,
+        .FlipV => 180u16,
+        .Transpose => 270u16,
+        .Rotate90CW => 90u16,
+        .Transverse => 90u16,
+        .Rotate270CW => 270u16,
+    }
+}
+
+/// True iff the orientation includes a mirror reflection (`FlipH`, `FlipV`, `Transpose`, `Transverse`).
+pub fn Orientation.is_mirrored(o: Orientation) -> bool {
+    match o {
+        .FlipH => true,
+        .FlipV => true,
+        .Transpose => true,
+        .Transverse => true,
+        _ => false,
+    }
+}
+
+/// True iff applying the orientation swaps image width and height (`5..=8`).
+pub fn Orientation.swaps_dimensions(o: Orientation) -> bool {
+    match o {
+        .Transpose => true,
+        .Rotate90CW => true,
+        .Transverse => true,
+        .Rotate270CW => true,
+        _ => false,
+    }
+}
+
+/// Canonical string name of `Orientation`.
+pub fn Orientation.name(o: Orientation) -> str {
+    match o {
+        .Normal => "Normal",
+        .FlipH => "FlipH",
+        .Rotate180 => "Rotate180",
+        .FlipV => "FlipV",
+        .Transpose => "Transpose",
+        .Rotate90CW => "Rotate90CW",
+        .Transverse => "Transverse",
+        .Rotate270CW => "Rotate270CW",
+    }
+}
+
+/// High-level photographic summary distilled from IFD0, ExifIFD, and GPSIFD tags.
+@derive(Eq, Show)
+pub struct CameraSummary {
+    /// Camera manufacturer (`Make`, `0x010F`).
+    pub make: Option<str>,
+    /// Camera model (`Model`, `0x0110`).
+    pub model: Option<str>,
+    /// Lens manufacturer (`LensMake`, `0xA433`).
+    pub lens_make: Option<str>,
+    /// Lens model (`LensModel`, `0xA434`).
+    pub lens: Option<str>,
+    /// Image orientation (`Orientation`, `0x0112`, `1..=8`).
+    pub orientation: Option<Orientation>,
+    /// Original capture date/time (`DateTimeOriginal`, `0x9003`).
+    pub datetime_original: Option<str>,
+    /// Timezone offset for `DateTimeOriginal` (`OffsetTimeOriginal`, `0x9011`, e.g. `"-03:00"`).
+    pub offset_time_original: Option<str>,
+    /// File modification date/time (`DateTime`, `0x0132`).
+    pub datetime: Option<str>,
+    /// Exact exposure time rational (`ExposureTime`, `0x829A`, e.g. `1/250`).
+    pub exposure_time: Option<Rational>,
+    /// Aperture f-number (`FNumber`, `0x829D`, e.g. `2.8`).
+    pub f_number: Option<f64>,
+    /// ISO sensitivity (`ISOSpeedRatings` `0x8827`, falling back to `ISOSpeed` `0x8833` / `REI` `0x8832`).
+    pub iso: Option<u32>,
+    /// Focal length in millimeters (`FocalLength`, `0x920A`).
+    pub focal_length_mm: Option<f64>,
+    /// 35mm-equivalent focal length (`FocalLengthIn35mmFilm`, `0xA405`).
+    pub focal_length_35mm: Option<u16>,
+    /// Image pixel width (`PixelXDimension` `0xA002`, falling back to `ImageWidth` `0x0100`).
+    pub width: Option<u32>,
+    /// Image pixel height (`PixelYDimension` `0xA003`, falling back to `ImageLength` `0x0101`).
+    pub height: Option<u32>,
+    /// Flash status bitmask (`Flash`, `0x9209`).
+    pub flash: Option<u16>,
+    /// White balance mode (`WhiteBalance`, `0xA403`: `0` auto, `1` manual).
+    pub white_balance: Option<u16>,
+    /// Color space (`ColorSpace`, `0xA001`: `1` sRGB, `0xFFFF` uncalibrated).
+    pub color_space: Option<u16>,
+    /// Decoded WGS84 GPS coordinates and altitude/heading/time.
+    pub gps: Option<GpsInfo>,
+    /// Editing or firmware software (`Software`, `0x0131`).
+    pub software: Option<str>,
+    /// Photographer / Artist (`Artist`, `0x013B`).
+    pub artist: Option<str>,
+    /// Copyright notice (`Copyright`, `0x8298`).
+    pub copyright: Option<str>,
+    /// Decoded EXIF `UserComment` (`0x9286`) respecting ASCII/UNICODE/JIS header prefix.
+    pub user_comment: Option<str>,
+}
+
+/// Exposure duration in seconds derived from `summary.exposure_time` (`.None` if absent or `den == 0`).
+pub fn CameraSummary.exposure_time_sec(s: CameraSummary) -> Option<f64> {
+    if s.exposure_time is .Some(r) {
+        return r.to_f64()
+    }
+    .None
+}
+
+/// Unified metadata bundle extracted from an image buffer without decoding pixel data.
+@derive(Eq, Show)
+pub struct ImageMetadata {
+    /// Detected image container (`Jpeg`, `Tiff`, `Png`, `WebP`).
+    pub container: ImageContainer,
+    /// Parsed TIFF/EXIF directory entries when present.
+    pub exif: Option<TiffExif>,
+    /// High-level camera summary derived from `exif` when present.
+    pub summary: Option<CameraSummary>,
+    /// Parsed IPTC IIM v4 metadata when present (e.g. JPEG `APP13`).
+    pub iptc: Option<IptcMetadata>,
+}
+
+/// Extract a high-level `CameraSummary` from an already-parsed `TiffExif`.
+pub fn summarize_camera(exif: TiffExif) -> CameraSummary fails { ExifError } {
+    let orientation: Option<Orientation> = if exif.get_u16(.Ifd0, TAG_ORIENTATION) is .Some(code) {
+        let .Some(o) = Orientation.from_code(code) else {
+            fail .InvalidOrientation { value: code }
+        }
+        .Some(o)
+    } else {
+        .None
+    }
+
+    let iso: Option<u32> = if exif.get_u32(.ExifIfd, TAG_ISO_SPEED_RATINGS) is .Some(v) {
+        .Some(v)
+    } else if exif.get_u32(.ExifIfd, TAG_ISO_SPEED) is .Some(v) {
+        .Some(v)
+    } else {
+        exif.get_u32(.ExifIfd, TAG_RECOMMENDED_EXPOSURE_INDEX)
+    }
+
+    let width: Option<u32> = if exif.get_u32(.ExifIfd, TAG_PIXEL_X_DIMENSION) is .Some(w) {
+        .Some(w)
+    } else {
+        exif.get_u32(.Ifd0, TAG_IMAGE_WIDTH)
+    }
+
+    let height: Option<u32> = if exif.get_u32(.ExifIfd, TAG_PIXEL_Y_DIMENSION) is .Some(h) {
+        .Some(h)
+    } else {
+        exif.get_u32(.Ifd0, TAG_IMAGE_LENGTH)
+    }
+
+    let user_comment: Option<str> = if exif.find_view(.ExifIfd, TAG_USER_COMMENT) is .Some(e) {
+        match e.value {
+            .Undefined(raw) => .Some(decode_user_comment(raw.view_of(), exif.byte_order)),
+            .Byte(raw) => .Some(decode_user_comment(raw.view_of(), exif.byte_order)),
+            .Ascii(xs) => if xs.len() > 0u64 { .Some(xs[0u64].clone()) } else { .None },
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    let gps: Option<GpsInfo> = extract_gps(exif)?
+
+    CameraSummary {
+        make: exif.get_str(.Ifd0, TAG_MAKE),
+        model: exif.get_str(.Ifd0, TAG_MODEL),
+        lens_make: exif.get_str(.ExifIfd, TAG_LENS_MAKE),
+        lens: exif.get_str(.ExifIfd, TAG_LENS_MODEL),
+        orientation,
+        datetime_original: exif.get_str(.ExifIfd, TAG_DATE_TIME_ORIGINAL),
+        offset_time_original: exif.get_str(.ExifIfd, TAG_OFFSET_TIME_ORIGINAL),
+        datetime: exif.get_str(.Ifd0, TAG_DATE_TIME),
+        exposure_time: exif.get_rational(.ExifIfd, TAG_EXPOSURE_TIME),
+        f_number: exif.get_f64(.ExifIfd, TAG_F_NUMBER),
+        iso,
+        focal_length_mm: exif.get_f64(.ExifIfd, TAG_FOCAL_LENGTH),
+        focal_length_35mm: exif.get_u16(.ExifIfd, TAG_FOCAL_LENGTH_IN_35MM_FILM),
+        width,
+        height,
+        flash: exif.get_u16(.ExifIfd, TAG_FLASH),
+        white_balance: exif.get_u16(.ExifIfd, TAG_WHITE_BALANCE),
+        color_space: exif.get_u16(.ExifIfd, TAG_COLOR_SPACE),
+        gps,
+        software: exif.get_str(.Ifd0, TAG_SOFTWARE),
+        artist: exif.get_str(.Ifd0, TAG_ARTIST),
+        copyright: exif.get_str(.Ifd0, TAG_COPYRIGHT),
+        user_comment,
+    }
+}
+
+/// Probe `bytes` (JPEG, TIFF, PNG, or WebP) and parse its TIFF/EXIF block without decoding pixels.
+pub fn parse_exif(bytes: [u8]) -> TiffExif fails { ExifError } {
+    let span: Span = find_exif_payload_span(bytes)?
+    let payload: [u8] = span.slice(bytes)?
+    parse_tiff(payload)?
+}
+
+/// Probe `bytes` (JPEG, TIFF, PNG, or WebP) and extract all available EXIF, `CameraSummary`, GPS,
+/// and IPTC IIM metadata without decoding any pixel data.
+pub fn parse_metadata(bytes: [u8]) -> ImageMetadata fails { ExifError } {
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    let container: ImageContainer = detect_container(bytes)
+    if container == .Unknown {
+        fail .UnsupportedContainer
+    }
+
+    let exif_span_res: Result<Span, ExifError> = try find_exif_payload_span(bytes)
+    let exif_opt: Option<TiffExif> = match exif_span_res {
+        .Ok(sp) => {
+            let payload: [u8] = sp.slice(bytes)?
+            .Some(parse_tiff(payload)?)
+        },
+        .Err(e) => {
+            if e is .ExifNotFound {
+                .None
+            } else {
+                fail e
+            }
+        },
+    }
+
+    let summary_opt: Option<CameraSummary> = if exif_opt is .Some(ex) {
+        .Some(summarize_camera(ex)?)
+    } else {
+        .None
+    }
+
+    let iptc_opt: Option<IptcMetadata> = if container == .Jpeg {
+        let iptc_res: Result<Span, ExifError> = try find_iptc_payload_span(bytes)
+        match iptc_res {
+            .Ok(sp) => {
+                let payload: [u8] = sp.slice(bytes)?
+                .Some(parse_iptc(payload)?)
+            },
+            .Err(e) => {
+                if e is .IptcNotFound {
+                    .None
+                } else {
+                    fail e
+                }
+            },
+        }
+    } else {
+        .None
+    }
+
+    ImageMetadata {
+        container,
+        exif: exif_opt,
+        summary: summary_opt,
+        iptc: iptc_opt,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8259 JSON Export via `std.json.Writer`
+// ---------------------------------------------------------------------------
+
+priv fn write_opt_str_field(mut w: std.json.Writer, key: str, v: Option<str>) {
+    if v is .Some(s) {
+        w.field_str(key, s)
+    } else {
+        w.field_null(key)
+    }
+}
+
+priv fn write_opt_f64_field(mut w: std.json.Writer, key: str, v: Option<f64>) {
+    if v is .Some(f) {
+        if std.f64.is_finite(f) {
+            w.field_f64(key, f)
+        } else {
+            w.field_null(key)
+        }
+    } else {
+        w.field_null(key)
+    }
+}
+
+priv fn write_opt_u64_field(mut w: std.json.Writer, key: str, v: Option<u64>) {
+    if v is .Some(n) {
+        w.field_u64(key, n)
+    } else {
+        w.field_null(key)
+    }
+}
+
+priv fn write_f64_safe(mut w: std.json.Writer, f: f64) {
+    if std.f64.is_finite(f) {
+        w.f64(f)
+    } else {
+        w.null()
+    }
+}
+
+priv fn write_field_value_json(mut w: std.json.Writer, val: FieldValue) {
+    match val {
+        .Byte(xs) => {
+            w.begin_array()
+            for i in 0u64..xs.len() { w.u64(xs[i].to_u64()) }
+            w.end_array()
+        },
+        .Ascii(xs) => {
+            if xs.len() == 1u64 {
+                w.str(xs[0u64])
+            } else {
+                w.begin_array()
+                for i in 0u64..xs.len() { w.str(xs[i]) }
+                w.end_array()
+            }
+        },
+        .Short(xs) => {
+            if xs.len() == 1u64 {
+                w.u64(xs[0u64].to_u64())
+            } else {
+                w.begin_array()
+                for i in 0u64..xs.len() { w.u64(xs[i].to_u64()) }
+                w.end_array()
+            }
+        },
+        .Long(xs) => {
+            if xs.len() == 1u64 {
+                w.u64(xs[0u64].to_u64())
+            } else {
+                w.begin_array()
+                for i in 0u64..xs.len() { w.u64(xs[i].to_u64()) }
+                w.end_array()
+            }
+        },
+        .Rational(xs) => {
+            w.begin_array()
+            for i in 0u64..xs.len() {
+                let r: Rational = xs[i]
+                w.begin_object()
+                w.field_u64("num", r.num.to_u64())
+                w.field_u64("den", r.den.to_u64())
+                write_opt_f64_field(mut w, "value", r.to_f64())
+                w.end_object()
+            }
+            w.end_array()
+        },
+        .SByte(xs) => {
+            w.begin_array()
+            for i in 0u64..xs.len() { w.i64(xs[i].to_i64()) }
+            w.end_array()
+        },
+        .Undefined(xs) => {
+            w.begin_array()
+            for i in 0u64..xs.len() { w.u64(xs[i].to_u64()) }
+            w.end_array()
+        },
+        .SShort(xs) => {
+            if xs.len() == 1u64 {
+                w.i64(xs[0u64].to_i64())
+            } else {
+                w.begin_array()
+                for i in 0u64..xs.len() { w.i64(xs[i].to_i64()) }
+                w.end_array()
+            }
+        },
+        .SLong(xs) => {
+            if xs.len() == 1u64 {
+                w.i64(xs[0u64].to_i64())
+            } else {
+                w.begin_array()
+                for i in 0u64..xs.len() { w.i64(xs[i].to_i64()) }
+                w.end_array()
+            }
+        },
+        .SRational(xs) => {
+            w.begin_array()
+            for i in 0u64..xs.len() {
+                let r: SRational = xs[i]
+                w.begin_object()
+                w.field_i64("num", r.num.to_i64())
+                w.field_i64("den", r.den.to_i64())
+                write_opt_f64_field(mut w, "value", r.to_f64())
+                w.end_object()
+            }
+            w.end_array()
+        },
+        .Float(xs) => {
+            if xs.len() == 1u64 {
+                write_f64_safe(mut w, xs[0u64].to_f64())
+            } else {
+                w.begin_array()
+                for i in 0u64..xs.len() { write_f64_safe(mut w, xs[i].to_f64()) }
+                w.end_array()
+            }
+        },
+        .Double(xs) => {
+            if xs.len() == 1u64 {
+                write_f64_safe(mut w, xs[0u64])
+            } else {
+                w.begin_array()
+                for i in 0u64..xs.len() { write_f64_safe(mut w, xs[i]) }
+                w.end_array()
+            }
+        },
+    }
+}
+
+priv fn write_gps_json(mut w: std.json.Writer, gps: GpsInfo) {
+    w.begin_object()
+    write_opt_f64_field(mut w, "latitude", .Some(gps.latitude))
+    write_opt_f64_field(mut w, "longitude", .Some(gps.longitude))
+    write_opt_f64_field(mut w, "altitude_m", gps.altitude_m)
+    write_opt_str_field(mut w, "timestamp_utc", gps.timestamp_utc)
+    write_opt_str_field(mut w, "datestamp", gps.datestamp)
+    write_opt_f64_field(mut w, "speed", gps.speed)
+    write_opt_str_field(mut w, "speed_ref", gps.speed_ref)
+    write_opt_f64_field(mut w, "img_direction", gps.img_direction)
+    write_opt_str_field(mut w, "img_direction_ref", gps.img_direction_ref)
+    w.end_object()
+}
+
+priv fn write_summary_json(mut w: std.json.Writer, s: CameraSummary) {
+    w.begin_object()
+    write_opt_str_field(mut w, "make", s.make)
+    write_opt_str_field(mut w, "model", s.model)
+    write_opt_str_field(mut w, "lens_make", s.lens_make)
+    write_opt_str_field(mut w, "lens", s.lens)
+    if s.orientation is .Some(o) {
+        w.key("orientation")
+        w.begin_object()
+        w.field_u64("code", o.to_code().to_u64())
+        w.field_str("name", o.name())
+        w.field_u64("rotation_degrees", o.rotation_degrees().to_u64())
+        w.field_bool("is_mirrored", o.is_mirrored())
+        w.end_object()
+    } else {
+        w.field_null("orientation")
+    }
+    write_opt_str_field(mut w, "datetime_original", s.datetime_original)
+    write_opt_str_field(mut w, "offset_time_original", s.offset_time_original)
+    write_opt_str_field(mut w, "datetime", s.datetime)
+    if s.exposure_time is .Some(r) {
+        w.field_str("exposure_time", r.format())
+        write_opt_f64_field(mut w, "exposure_time_sec", r.to_f64())
+    } else {
+        w.field_null("exposure_time")
+        w.field_null("exposure_time_sec")
+    }
+    write_opt_f64_field(mut w, "f_number", s.f_number)
+    write_opt_u64_field(mut w, "iso", if s.iso is .Some(v) { .Some(v.to_u64()) } else { .None })
+    write_opt_f64_field(mut w, "focal_length_mm", s.focal_length_mm)
+    write_opt_u64_field(mut w, "focal_length_35mm", if s.focal_length_35mm is .Some(v) { .Some(v.to_u64()) } else { .None })
+    write_opt_u64_field(mut w, "width", if s.width is .Some(v) { .Some(v.to_u64()) } else { .None })
+    write_opt_u64_field(mut w, "height", if s.height is .Some(v) { .Some(v.to_u64()) } else { .None })
+    write_opt_u64_field(mut w, "flash", if s.flash is .Some(v) { .Some(v.to_u64()) } else { .None })
+    write_opt_u64_field(mut w, "white_balance", if s.white_balance is .Some(v) { .Some(v.to_u64()) } else { .None })
+    write_opt_u64_field(mut w, "color_space", if s.color_space is .Some(v) { .Some(v.to_u64()) } else { .None })
+    if s.gps is .Some(g) {
+        w.key("gps")
+        write_gps_json(mut w, g)
+    } else {
+        w.field_null("gps")
+    }
+    write_opt_str_field(mut w, "software", s.software)
+    write_opt_str_field(mut w, "artist", s.artist)
+    write_opt_str_field(mut w, "copyright", s.copyright)
+    write_opt_str_field(mut w, "user_comment", s.user_comment)
+    w.end_object()
+}
+
+priv fn write_iptc_json(mut w: std.json.Writer, iptc: IptcMetadata) {
+    w.begin_object()
+    write_opt_str_field(mut w, "object_name", iptc.object_name)
+    w.key("keywords")
+    w.begin_array()
+    for i in 0u64..iptc.keywords.len() {
+        w.str(iptc.keywords[i])
+    }
+    w.end_array()
+    write_opt_str_field(mut w, "date_created", iptc.date_created)
+    write_opt_str_field(mut w, "time_created", iptc.time_created)
+    write_opt_str_field(mut w, "byline", iptc.byline)
+    write_opt_str_field(mut w, "byline_title", iptc.byline_title)
+    write_opt_str_field(mut w, "city", iptc.city)
+    write_opt_str_field(mut w, "province_state", iptc.province_state)
+    write_opt_str_field(mut w, "country_code", iptc.country_code)
+    write_opt_str_field(mut w, "country", iptc.country)
+    write_opt_str_field(mut w, "headline", iptc.headline)
+    write_opt_str_field(mut w, "credit", iptc.credit)
+    write_opt_str_field(mut w, "source", iptc.source)
+    write_opt_str_field(mut w, "copyright_notice", iptc.copyright_notice)
+    write_opt_str_field(mut w, "caption_abstract", iptc.caption_abstract)
+    write_opt_str_field(mut w, "writer_editor", iptc.writer_editor)
+    w.field_u64("dataset_count", iptc.raw_datasets.len())
+    w.end_object()
+}
+
+/// Serialize `ImageMetadata` (container, camera summary, GPS, all TIFF/EXIF entries, and IPTC IIM)
+/// as a compact RFC 8259 JSON string using `std.json.Writer`.
+pub fn to_json(metadata: ImageMetadata) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("container", metadata.container.name())
+
+    if metadata.summary is .Some(s) {
+        w.key("summary")
+        write_summary_json(mut w, s)
+    } else {
+        w.field_null("summary")
+    }
+
+    if metadata.exif is .Some(ex) {
+        w.key("exif")
+        w.begin_object()
+        w.field_str("byte_order", ex.byte_order.name())
+        w.field_str("byte_order_code", ex.byte_order.code())
+        w.key("entries")
+        w.begin_array()
+        for i in 0u64..ex.entries.len() {
+            if ex.entries.get_view(i) is .Some(e) {
+                w.begin_object()
+                w.field_str("ifd", e.ifd.name())
+                w.field_u64("tag", e.tag.to_u64())
+                w.field_str("tag_hex", format_hex_u16(e.tag))
+                w.field_str("name", tag_display_name(e.ifd, e.tag))
+                w.field_str("type", e.field_type.name())
+                w.key("value")
+                write_field_value_json(mut w, e.value)
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+    } else {
+        w.field_null("exif")
+    }
+
+    if metadata.iptc is .Some(ip) {
+        w.key("iptc")
+        write_iptc_json(mut w, ip)
+    } else {
+        w.field_null("iptc")
+    }
+
+    w.end_object()
+    w.finish()
+}

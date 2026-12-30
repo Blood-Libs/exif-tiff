@@ -1,0 +1,626 @@
+/// Zero-allocation image container prober and metadata payload span extractor for
+/// JPEG (APP1 EXIF / APP1 XMP / APP13 Photoshop 8BIM IPTC), TIFF (`II`/`MM`),
+/// PNG (`eXIf` chunk), and WebP (RIFF `EXIF` / `XMP ` chunks), plus a lossless
+/// zero-reencode JPEG metadata privacy sanitizer (`strip_jpeg_metadata`).
+namespace exif_tiff
+
+/// Supported image container formats probed from magic bytes without decoding pixels.
+@derive(Copy, Eq, Show)
+pub enum ImageContainer {
+    /// JPEG / JFIF / Exif stream (`0xFF 0xD8` SOI).
+    Jpeg,
+    /// Raw TIFF 6.0 container (`"II\x2A\x00"` Little-Endian or `"MM\x00\x2A"` Big-Endian).
+    Tiff,
+    /// PNG container (`\x89PNG\r\n\x1A\n`, PNG Extensions 1.5 `eXIf` chunk).
+    Png,
+    /// WebP RIFF container (`RIFF....WEBP`, `EXIF` sub-chunk).
+    WebP,
+    /// Unrecognized or too-short byte stream.
+    Unknown,
+}
+
+/// Return the canonical lowercase name of an `ImageContainer`.
+pub fn ImageContainer.name(c: ImageContainer) -> str {
+    match c {
+        .Jpeg => "jpeg",
+        .Tiff => "tiff",
+        .Png => "png",
+        .WebP => "webp",
+        .Unknown => "unknown",
+    }
+}
+
+/// Half-open byte range `[start, end)` referencing a payload slice inside an input buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    /// Inclusive start byte offset.
+    pub start: u64,
+    /// Exclusive end byte offset (`end >= start`).
+    pub end: u64,
+}
+
+/// Number of bytes covered by `s`.
+@inline
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True iff `s` covers zero bytes.
+@inline
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the byte slice referenced by `s` inside `bytes`.
+/// Fails with `TruncatedInput` if `s` exceeds `bytes.len()` or `s.start > s.end`.
+pub fn Span.slice(s: Span, bytes: [u8]) -> [u8] fails { ExifError } {
+    if s.start > s.end || s.end > bytes.len() {
+        fail .TruncatedInput { needed: s.end, available: bytes.len() }
+    }
+    bytes[s.start..s.end]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation magic-byte helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn match4(bytes: [u8], at: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    if bytes.len() < at || bytes.len() - at < 4u64 { return false }
+    bytes[at] == b0
+        && bytes[at + 1u64] == b1
+        && bytes[at + 2u64] == b2
+        && bytes[at + 3u64] == b3
+}
+
+@inline
+priv fn has_exif_header(bytes: [u8], at: u64, end: u64) -> bool {
+    if end < at || end - at < 6u64 { return false }
+    // "Exif\0\0" = 45 78 69 66 00 00
+    bytes[at] == 0x45u8
+        && bytes[at + 1u64] == 0x78u8
+        && bytes[at + 2u64] == 0x69u8
+        && bytes[at + 3u64] == 0x66u8
+        && bytes[at + 4u64] == 0x00u8
+        && bytes[at + 5u64] == 0x00u8
+}
+
+@inline
+priv fn has_xmp_header(bytes: [u8], at: u64, end: u64) -> bool {
+    // "http://ns.adobe.com/xap/1.0/\0" (29 bytes)
+    if end < at || end - at < 29u64 { return false }
+    let sig: [u8] = "http://ns.adobe.com/xap/1.0/"
+    for i in 0u64..28u64 {
+        if bytes[at + i] != sig[i] { return false }
+    }
+    bytes[at + 28u64] == 0x00u8
+}
+
+@inline
+priv fn has_photoshop3_header(bytes: [u8], at: u64, end: u64) -> bool {
+    // "Photoshop 3.0\0" (14 bytes)
+    if end < at || end - at < 14u64 { return false }
+    let sig: [u8] = "Photoshop 3.0"
+    for i in 0u64..13u64 {
+        if bytes[at + i] != sig[i] { return false }
+    }
+    bytes[at + 13u64] == 0x00u8
+}
+
+@inline
+priv fn is_tiff_header(bytes: [u8]) -> bool {
+    if bytes.len() < 4u64 { return false }
+    let le: bool = bytes[0u64] == 0x49u8 && bytes[1u64] == 0x49u8 && bytes[2u64] == 0x2Au8 && bytes[3u64] == 0x00u8
+    let be: bool = bytes[0u64] == 0x4Du8 && bytes[1u64] == 0x4Du8 && bytes[2u64] == 0x00u8 && bytes[3u64] == 0x2Au8
+    le || be
+}
+
+@inline
+priv fn is_png_signature(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    bytes[0u64] == 0x89u8
+        && bytes[1u64] == 0x50u8
+        && bytes[2u64] == 0x4Eu8
+        && bytes[3u64] == 0x47u8
+        && bytes[4u64] == 0x0Du8
+        && bytes[5u64] == 0x0Au8
+        && bytes[6u64] == 0x1Au8
+        && bytes[7u64] == 0x0Au8
+}
+
+@inline
+priv fn is_webp_signature(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 { return false }
+    match4(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8) // "RIFF"
+        && match4(bytes, 8u64, 0x57u8, 0x45u8, 0x42u8, 0x50u8) // "WEBP"
+}
+
+/// Detect the image container format from leading magic bytes without allocating or decoding pixels.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn detect_container(bytes: [u8]) -> ImageContainer {
+    if bytes.len() >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 {
+        return .Jpeg
+    }
+    if is_tiff_header(bytes) {
+        return .Tiff
+    }
+    if is_png_signature(bytes) {
+        return .Png
+    }
+    if is_webp_signature(bytes) {
+        return .WebP
+    }
+    .Unknown
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation container span finders
+// ---------------------------------------------------------------------------
+
+/// Advance past JPEG fill bytes (`0xFF+`) and return `(marker_byte, pos_after_marker)`.
+/// Expects `bytes[pos] == 0xFF`.
+priv fn read_jpeg_marker(bytes: [u8], start_pos: u64) -> (u8, u64) fails { ExifError } {
+    let n: u64 = bytes.len()
+    if start_pos >= n {
+        fail .TruncatedInput { needed: start_pos + 1u64, available: n }
+    }
+    if bytes[start_pos] != 0xFFu8 {
+        fail .InvalidContainer { at: start_pos }
+    }
+    loop (p: u64 = start_pos + 1u64) {
+        if p >= n {
+            fail .TruncatedInput { needed: p + 1u64, available: n }
+        }
+        let m: u8 = bytes[p]
+        if m == 0xFFu8 {
+            continue(p + 1u64)
+        }
+        break (m, p + 1u64)
+    }
+}
+
+/// True for JPEG standalone markers without a 2-byte length field (TEM `0x01`, RST0..RST7 `0xD0..0xD7`, SOI `0xD8`).
+@inline
+priv fn is_jpeg_standalone_marker(marker: u8) -> bool {
+    marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8)
+}
+
+/// Scan JPEG markers up to `SOS` (`0xFFDA`) or `EOI` (`0xFFD9`) for the EXIF APP1 (`0xFFE1`) payload.
+/// Skips XMP APP1 segments (`"http://ns.adobe.com/xap/1.0/\0"`) and never scans compressed image data.
+priv fn find_jpeg_exif_span(bytes: [u8]) -> Span fails { ExifError } {
+    let n: u64 = bytes.len()
+    if n < 2u64 || bytes[0u64] != 0xFFu8 || bytes[1u64] != 0xD8u8 {
+        fail .InvalidContainer { at: 0u64 }
+    }
+    loop (pos: u64 = 2u64) {
+        if pos >= n {
+            fail .ExifNotFound
+        }
+        let (marker, after_m): (u8, u64) = read_jpeg_marker(bytes, pos)?
+        // Stop immediately at SOS (Start of Scan) or EOI (End of Image) without scanning compressed pixels.
+        if marker == 0xDAu8 || marker == 0xD9u8 {
+            fail .ExifNotFound
+        }
+        if marker == 0x00u8 {
+            fail .InvalidContainer { at: pos }
+        }
+        if is_jpeg_standalone_marker(marker) {
+            continue(after_m)
+        }
+        if n - after_m < 2u64 {
+            fail .TruncatedInput { needed: after_m + 2u64, available: n }
+        }
+        let seg_len: u64 = std.bytes.load_u16_be(bytes, after_m).to_u64()
+        if seg_len < 2u64 {
+            fail .InvalidContainer { at: after_m }
+        }
+        let payload_len: u64 = seg_len - 2u64
+        let payload_start: u64 = after_m + 2u64
+        if n - payload_start < payload_len {
+            fail .TruncatedInput { needed: payload_start + payload_len, available: n }
+        }
+        let payload_end: u64 = payload_start + payload_len
+        if marker == 0xE1u8 && has_exif_header(bytes, payload_start, payload_end) {
+            break Span { start: payload_start + 6u64, end: payload_end }
+        }
+        continue(payload_end)
+    }
+}
+
+/// Scan PNG chunks (O(1) skip per chunk length) to locate the `eXIf` chunk payload (PNG Extensions 1.5).
+priv fn find_png_exif_span(bytes: [u8]) -> Span fails { ExifError } {
+    let n: u64 = bytes.len()
+    if !is_png_signature(bytes) {
+        fail .InvalidContainer { at: 0u64 }
+    }
+    loop (pos: u64 = 8u64) {
+        if pos >= n {
+            fail .ExifNotFound
+        }
+        // Each PNG chunk requires 4B length + 4B type + data + 4B CRC = at least 12 bytes.
+        if n - pos < 12u64 {
+            fail .TruncatedInput { needed: pos + 12u64, available: n }
+        }
+        let chunk_len: u64 = std.bytes.load_u32_be(bytes, pos).to_u64()
+        // PNG spec §5.3 limits chunk length to 2^31 - 1 (0x7FFFFFFF).
+        if chunk_len > 0x7FFF_FFFFu64 {
+            fail .InvalidContainer { at: pos }
+        }
+        let data_start: u64 = pos + 8u64
+        // Verify data + 4B CRC fits without overflow.
+        let avail_after_hdr: u64 = n - data_start
+        if avail_after_hdr < 4u64 || chunk_len > avail_after_hdr - 4u64 {
+            fail .TruncatedInput { needed: data_start + chunk_len + 4u64, available: n }
+        }
+        let data_end: u64 = data_start + chunk_len
+        // "eXIf" = 65 58 49 66
+        if match4(bytes, pos + 4u64, 0x65u8, 0x58u8, 0x49u8, 0x66u8) {
+            break Span { start: data_start, end: data_end }
+        }
+        // "IEND" = 49 45 4E 44
+        if match4(bytes, pos + 4u64, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8) {
+            fail .ExifNotFound
+        }
+        continue(data_end + 4u64)
+    }
+}
+
+/// Scan WebP RIFF sub-chunks (with even-byte padding) to locate the `EXIF` chunk payload.
+/// Strips an optional leading `"Exif\0\0"` prefix per the WebP container specification.
+priv fn find_webp_exif_span(bytes: [u8]) -> Span fails { ExifError } {
+    let n: u64 = bytes.len()
+    if !is_webp_signature(bytes) {
+        fail .InvalidContainer { at: 0u64 }
+    }
+    let riff_size: u64 = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    if riff_size < 4u64 {
+        fail .InvalidContainer { at: 4u64 }
+    }
+    if riff_size > n - 8u64 {
+        fail .TruncatedInput { needed: 8u64 + riff_size, available: n }
+    }
+    let riff_end: u64 = 8u64 + riff_size
+    loop (pos: u64 = 12u64) {
+        if pos >= riff_end {
+            fail .ExifNotFound
+        }
+        if riff_end - pos < 8u64 {
+            fail .TruncatedInput { needed: pos + 8u64, available: riff_end }
+        }
+        let chunk_size: u64 = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+        let data_start: u64 = pos + 8u64
+        if chunk_size > riff_end - data_start {
+            fail .TruncatedInput { needed: data_start + chunk_size, available: riff_end }
+        }
+        let data_end: u64 = data_start + chunk_size
+        // "EXIF" = 45 58 49 46
+        if match4(bytes, pos, 0x45u8, 0x58u8, 0x49u8, 0x46u8) {
+            if has_exif_header(bytes, data_start, data_end) {
+                break Span { start: data_start + 6u64, end: data_end }
+            }
+            break Span { start: data_start, end: data_end }
+        }
+        let pad: u64 = chunk_size & 1u64
+        if pad > riff_end - data_end {
+            // Trailing pad byte missing at end of RIFF stream — no further chunks exist.
+            fail .ExifNotFound
+        }
+        continue(data_end + pad)
+    }
+}
+
+/// Locate the raw TIFF/EXIF payload byte `Span` inside a JPEG, TIFF, PNG, or WebP buffer
+/// without decoding pixels or performing any heap allocation.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn find_exif_payload_span(bytes: [u8]) -> Span fails { ExifError } {
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    match detect_container(bytes) {
+        .Jpeg => find_jpeg_exif_span(bytes)?,
+        .Tiff => {
+            if bytes.len() < 8u64 {
+                fail .TruncatedInput { needed: 8u64, available: bytes.len() }
+            }
+            Span { start: 0u64, end: bytes.len() }
+        },
+        .Png => find_png_exif_span(bytes)?,
+        .WebP => find_webp_exif_span(bytes)?,
+        .Unknown => fail .UnsupportedContainer,
+    }
+}
+
+/// Locate the IPTC-NAA resource (`8BIM`, ID `0x0404`) inside an already-extracted JPEG APP13
+/// payload starting with `"Photoshop 3.0\0"`, returning a `Span` relative to `payload`.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn find_iptc_in_app13_payload(payload: [u8]) -> Span fails { ExifError } {
+    let n: u64 = payload.len()
+    if !has_photoshop3_header(payload, 0u64, n) {
+        fail .IptcNotFound
+    }
+    loop (pos: u64 = 14u64) {
+        if pos >= n {
+            fail .IptcNotFound
+        }
+        // Minimum 8BIM header: 4B sig + 2B id + 2B padded empty Pascal name + 4B size = 12 bytes.
+        if n - pos < 12u64 {
+            fail .InvalidContainer { at: pos }
+        }
+        // "8BIM" = 38 42 49 4D (also accept "PHUT"/"DCSR"/"AgHg" Photoshop variants? Spec requires 8BIM)
+        if !match4(payload, pos, 0x38u8, 0x42u8, 0x49u8, 0x4Du8) {
+            fail .InvalidContainer { at: pos }
+        }
+        let res_id: u16 = std.bytes.load_u16_be(payload, pos + 4u64)
+        let name_len: u64 = payload[pos + 6u64].to_u64()
+        // Pascal string: 1 length byte + name_len bytes, padded to an even total length.
+        let name_total: u64 = 1u64 + name_len + ((1u64 + name_len) & 1u64)
+        let size_pos: u64 = pos + 6u64 + name_total
+        if size_pos > n || n - size_pos < 4u64 {
+            fail .TruncatedInput { needed: size_pos + 4u64, available: n }
+        }
+        let data_size: u64 = std.bytes.load_u32_be(payload, size_pos).to_u64()
+        let data_start: u64 = size_pos + 4u64
+        if data_size > n - data_start {
+            fail .TruncatedInput { needed: data_start + data_size, available: n }
+        }
+        let data_end: u64 = data_start + data_size
+        if res_id == 0x0404u16 {
+            break Span { start: data_start, end: data_end }
+        }
+        let pad: u64 = data_size & 1u64
+        if pad > n - data_end {
+            fail .IptcNotFound
+        }
+        continue(data_end + pad)
+    }
+}
+
+/// Locate the raw IPTC IIM payload byte `Span` inside a JPEG (`APP13` `0xFFED` `"Photoshop 3.0\0"`
+/// `8BIM` resource `0x0404`) without decoding pixels or allocating on the heap.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn find_iptc_payload_span(bytes: [u8]) -> Span fails { ExifError } {
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    if detect_container(bytes) != .Jpeg {
+        fail .IptcNotFound
+    }
+    let n: u64 = bytes.len()
+    loop (pos: u64 = 2u64) {
+        if pos >= n {
+            fail .IptcNotFound
+        }
+        let (marker, after_m): (u8, u64) = read_jpeg_marker(bytes, pos)?
+        if marker == 0xDAu8 || marker == 0xD9u8 {
+            fail .IptcNotFound
+        }
+        if marker == 0x00u8 {
+            fail .InvalidContainer { at: pos }
+        }
+        if is_jpeg_standalone_marker(marker) {
+            continue(after_m)
+        }
+        if n - after_m < 2u64 {
+            fail .TruncatedInput { needed: after_m + 2u64, available: n }
+        }
+        let seg_len: u64 = std.bytes.load_u16_be(bytes, after_m).to_u64()
+        if seg_len < 2u64 {
+            fail .InvalidContainer { at: after_m }
+        }
+        let payload_len: u64 = seg_len - 2u64
+        let payload_start: u64 = after_m + 2u64
+        if n - payload_start < payload_len {
+            fail .TruncatedInput { needed: payload_start + payload_len, available: n }
+        }
+        let payload_end: u64 = payload_start + payload_len
+        if marker == 0xEDu8 && has_photoshop3_header(bytes, payload_start, payload_end) {
+            let rel: Result<Span, ExifError> = try find_iptc_in_app13_payload(bytes[payload_start..payload_end])
+            match rel {
+                .Ok(sp) => break Span { start: payload_start + sp.start, end: payload_start + sp.end },
+                .Err(e) => {
+                    if e is .IptcNotFound {
+                        continue(payload_end)
+                    } else {
+                        fail e
+                    }
+                },
+            }
+        }
+        continue(payload_end)
+    }
+}
+
+/// Locate an XMP metadata payload byte `Span` inside a JPEG (`APP1` `"http://ns.adobe.com/xap/1.0/\0"`)
+/// or WebP (`XMP ` chunk) without allocating on the heap.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn find_xmp_payload_span(bytes: [u8]) -> Span fails { ExifError } {
+    if bytes.len() == 0u64 {
+        fail .Empty
+    }
+    match detect_container(bytes) {
+        .Jpeg => {
+            let n: u64 = bytes.len()
+            loop (pos: u64 = 2u64) {
+                if pos >= n {
+                    fail .XmpNotFound
+                }
+                let (marker, after_m): (u8, u64) = read_jpeg_marker(bytes, pos)?
+                if marker == 0xDAu8 || marker == 0xD9u8 {
+                    fail .XmpNotFound
+                }
+                if marker == 0x00u8 {
+                    fail .InvalidContainer { at: pos }
+                }
+                if is_jpeg_standalone_marker(marker) {
+                    continue(after_m)
+                }
+                if n - after_m < 2u64 {
+                    fail .TruncatedInput { needed: after_m + 2u64, available: n }
+                }
+                let seg_len: u64 = std.bytes.load_u16_be(bytes, after_m).to_u64()
+                if seg_len < 2u64 {
+                    fail .InvalidContainer { at: after_m }
+                }
+                let payload_len: u64 = seg_len - 2u64
+                let payload_start: u64 = after_m + 2u64
+                if n - payload_start < payload_len {
+                    fail .TruncatedInput { needed: payload_start + payload_len, available: n }
+                }
+                let payload_end: u64 = payload_start + payload_len
+                if marker == 0xE1u8 && has_xmp_header(bytes, payload_start, payload_end) {
+                    break Span { start: payload_start + 29u64, end: payload_end }
+                }
+                continue(payload_end)
+            }
+        },
+        .WebP => {
+            let n: u64 = bytes.len()
+            let riff_size: u64 = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+            if riff_size < 4u64 {
+                fail .InvalidContainer { at: 4u64 }
+            }
+            if riff_size > n - 8u64 {
+                fail .TruncatedInput { needed: 8u64 + riff_size, available: n }
+            }
+            let riff_end: u64 = 8u64 + riff_size
+            loop (pos: u64 = 12u64) {
+                if pos >= riff_end {
+                    fail .XmpNotFound
+                }
+                if riff_end - pos < 8u64 {
+                    fail .TruncatedInput { needed: pos + 8u64, available: riff_end }
+                }
+                let chunk_size: u64 = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+                let data_start: u64 = pos + 8u64
+                if chunk_size > riff_end - data_start {
+                    fail .TruncatedInput { needed: data_start + chunk_size, available: riff_end }
+                }
+                let data_end: u64 = data_start + chunk_size
+                // "XMP " = 58 4D 50 20
+                if match4(bytes, pos, 0x58u8, 0x4Du8, 0x50u8, 0x20u8) {
+                    break Span { start: data_start, end: data_end }
+                }
+                let pad: u64 = chunk_size & 1u64
+                if pad > riff_end - data_end {
+                    fail .XmpNotFound
+                }
+                continue(data_end + pad)
+            }
+        },
+        .Tiff => fail .XmpNotFound,
+        .Png => fail .XmpNotFound,
+        .Unknown => fail .UnsupportedContainer,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JPEG Privacy Sanitizer (lossless metadata stripper without re-encoding)
+// ---------------------------------------------------------------------------
+
+/// True for JPEG metadata markers stripped by `strip_jpeg_metadata`:
+/// - `APP1` (`0xE1`: EXIF & XMP)
+/// - `APP12` (`0xEC`: Picture Info / Ducky)
+/// - `APP13` (`0xED`: Photoshop / IPTC)
+/// - `COM` (`0xFE`: JPEG comments)
+///
+/// Preserves `SOI`, `APP0` (JFIF), `APP2` (ICC color profile), `APP14` (Adobe color transform),
+/// quantization/Huffman tables (`DQT`, `DHT`, `DRI`), frame headers (`SOF*`), `SOS`, entropy-coded
+/// pixel data, and `EOI` byte-for-byte.
+@inline
+priv fn should_strip_jpeg_marker(marker: u8) -> bool {
+    marker == 0xE1u8 || marker == 0xECu8 || marker == 0xEDu8 || marker == 0xFEu8
+}
+
+/// Losslessly remove EXIF (`APP1`), XMP (`APP1`), Picture Info (`APP12`), Photoshop/IPTC (`APP13`),
+/// and comment (`COM`) segments from a JPEG byte stream without decoding or re-encoding image pixels.
+/// Preserves `SOI`, `APP0` (JFIF), `APP2` (ICC), `APP14` (Adobe), `DQT`, `DHT`, `DRI`, `SOF*`,
+/// `SOS` + entropy-coded scan stream, and `EOI` verbatim.
+pub fn strip_jpeg_metadata(jpeg: [u8]) -> Vec<u8> fails { ExifError } {
+    let n: u64 = jpeg.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    if n < 2u64 || jpeg[0u64] != 0xFFu8 || jpeg[1u64] != 0xD8u8 {
+        fail .UnsupportedContainer
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xD8u8)
+
+    loop (pos: u64 = 2u64) {
+        if pos >= n {
+            // Reached EOF cleanly after segments (unusual without EOI, but fail on missing EOI/SOS only if truncated inside a marker).
+            break
+        }
+        let (marker, after_m): (u8, u64) = read_jpeg_marker(jpeg, pos)?
+        if marker == 0x00u8 {
+            fail .InvalidContainer { at: pos }
+        }
+        if marker == 0xD9u8 {
+            // EOI
+            out.push_byte(0xFFu8)
+            out.push_byte(0xD9u8)
+            break
+        }
+        if marker == 0xDAu8 {
+            // SOS: validate header length, then copy SOS + compressed entropy data + EOI verbatim.
+            if n - after_m < 2u64 {
+                fail .TruncatedInput { needed: after_m + 2u64, available: n }
+            }
+            let sos_len: u64 = std.bytes.load_u16_be(jpeg, after_m).to_u64()
+            if sos_len < 2u64 {
+                fail .InvalidContainer { at: after_m }
+            }
+            if n - after_m < sos_len {
+                fail .TruncatedInput { needed: after_m + sos_len, available: n }
+            }
+            out.push_byte(0xFFu8)
+            out.push_byte(0xDAu8)
+            out.push_bytes(jpeg[after_m..n])
+            break
+        }
+        if is_jpeg_standalone_marker(marker) {
+            out.push_byte(0xFFu8)
+            out.push_byte(marker)
+            continue(after_m)
+        }
+        if n - after_m < 2u64 {
+            fail .TruncatedInput { needed: after_m + 2u64, available: n }
+        }
+        let seg_len: u64 = std.bytes.load_u16_be(jpeg, after_m).to_u64()
+        if seg_len < 2u64 {
+            fail .InvalidContainer { at: after_m }
+        }
+        if n - after_m < seg_len {
+            fail .TruncatedInput { needed: after_m + seg_len, available: n }
+        }
+        let seg_end: u64 = after_m + seg_len
+        if !should_strip_jpeg_marker(marker) {
+            out.push_byte(0xFFu8)
+            out.push_byte(marker)
+            out.push_bytes(jpeg[after_m..seg_end])
+        }
+        continue(seg_end)
+    }
+
+    out.into_vec()
+}
+
+/// Wrap a raw TIFF/EXIF payload into a valid JPEG `APP1` (`0xFFE1`) segment with `"Exif\0\0"` header.
+/// Fails with `InvalidWriteValue` if the resulting segment length exceeds 65,535 bytes.
+pub fn wrap_jpeg_exif_app1(tiff_bytes: [u8]) -> Vec<u8> fails { ExifError } {
+    // 2B length field + 6B "Exif\0\0" + tiff_bytes.len() <= 65535
+    if tiff_bytes.len() > 65527u64 {
+        fail .InvalidWriteValue { tag: 0u16 }
+    }
+    let seg_len: u16 = (tiff_bytes.len() + 8u64).to_u16()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tiff_bytes.len() + 10u64)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xE1u8)
+    out.push_u16_be(seg_len)
+    out.push_str("Exif")
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    out.push_bytes(tiff_bytes)
+    out.into_vec()
+}

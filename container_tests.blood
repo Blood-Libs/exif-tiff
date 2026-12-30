@@ -1,0 +1,357 @@
+/// Container probing, span extraction, and lossless JPEG privacy sanitizer tests across
+/// JPEG (APP0/APP1 XMP/APP1 EXIF/APP2 ICC/APP13 IPTC/COM/SOF0/SOS/EOI), TIFF (`II`/`MM`),
+/// PNG (`eXIf` chunk), and WebP (RIFF `EXIF` chunk with/without `"Exif\0\0"` and odd-chunk padding).
+namespace exif_tiff
+
+// --- Synthetic Binary Container Builders (shared across tests in this package) ---
+
+priv fn build_sample_camera_exif(order: ByteOrder) -> Vec<u8> fails { ExifError } {
+    let ex: TiffExif = TiffExif.new(order)
+    ex.push(.Ifd0, TAG_MAKE, .Ascii(["Fujifilm"]))
+    ex.push(.Ifd0, TAG_MODEL, .Ascii(["X-T5"]))
+    ex.push(.Ifd0, TAG_ORIENTATION, .Short([6u16]))
+    ex.push(.Ifd0, TAG_X_RESOLUTION, .Rational([Rational.new(300u32, 1u32)]))
+    ex.push(.Ifd0, TAG_Y_RESOLUTION, .Rational([Rational.new(300u32, 1u32)]))
+    ex.push(.Ifd0, TAG_SOFTWARE, .Ascii(["BloodExif 0.1"]))
+    ex.push(.Ifd0, TAG_DATE_TIME, .Ascii(["2026:12:30 14:22:10"]))
+    ex.push(.Ifd0, TAG_ARTIST, .Ascii(["Leonardo Alonso"]))
+    ex.push(.Ifd0, TAG_COPYRIGHT, .Ascii(["Copyright 2026"]))
+
+    ex.push(.ExifIfd, TAG_EXPOSURE_TIME, .Rational([Rational.new(1u32, 500u32)]))
+    ex.push(.ExifIfd, TAG_F_NUMBER, .Rational([Rational.new(28u32, 10u32)]))
+    ex.push(.ExifIfd, TAG_ISO_SPEED_RATINGS, .Short([400u16]))
+    ex.push(.ExifIfd, TAG_DATE_TIME_ORIGINAL, .Ascii(["2026:12:30 14:22:10"]))
+    ex.push(.ExifIfd, TAG_OFFSET_TIME_ORIGINAL, .Ascii(["-03:00"]))
+    ex.push(.ExifIfd, TAG_FOCAL_LENGTH, .Rational([Rational.new(350u32, 10u32)]))
+    ex.push(.ExifIfd, TAG_FOCAL_LENGTH_IN_35MM_FILM, .Short([53u16]))
+    ex.push(.ExifIfd, TAG_PIXEL_X_DIMENSION, .Long([7728u32]))
+    ex.push(.ExifIfd, TAG_PIXEL_Y_DIMENSION, .Long([5152u32]))
+    ex.push(.ExifIfd, TAG_LENS_MAKE, .Ascii(["FUJIFILM"]))
+    ex.push(.ExifIfd, TAG_LENS_MODEL, .Ascii(["XF35mmF1.4 R"]))
+    ex.push(.ExifIfd, TAG_FLASH, .Short([16u16]))
+    ex.push(.ExifIfd, TAG_WHITE_BALANCE, .Short([0u16]))
+    ex.push(.ExifIfd, TAG_COLOR_SPACE, .Short([1u16]))
+
+    let sp_gps: GpsInfo = GpsInfo {
+        latitude: -23.5505,
+        longitude: -46.6333,
+        altitude_m: .Some(760.0),
+        timestamp_utc: .Some("17:22:10"),
+        datestamp: .Some("2026:12:30"),
+        speed: .Some(12.5),
+        speed_ref: .Some("K"),
+        img_direction: .Some(180.25),
+        img_direction_ref: .Some("T"),
+    }
+    append_gps_to_exif(sp_gps, mut ex)?
+    encode_tiff_exif(ex, order)?
+}
+
+priv fn push_png_chunk(mut b: std.bytes.Bytes, chunk_type: str, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    b.push_str(chunk_type)
+    b.push_bytes(data)
+    // Dummy 4-byte CRC (container prober skips CRC in O(1) without decoding pixels).
+    b.push_u32_be(0x1234_5678u32)
+}
+
+priv fn build_synthetic_png(exif_tiff: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(exif_tiff.len() + 128u64)
+    // 8-byte PNG signature
+    b.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    // Minimal 13-byte IHDR (1x1 RGB)
+    push_png_chunk(mut b, "IHDR", [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8])
+    // Unrelated tEXt chunk before eXIf to verify O(1) chunk skipping
+    push_png_chunk(mut b, "tEXt", "Comment\0skipped")
+    if exif_tiff.len() > 0u64 {
+        push_png_chunk(mut b, "eXIf", exif_tiff)
+    }
+    // Fake compressed IDAT
+    push_png_chunk(mut b, "IDAT", [0x78u8, 0x9Cu8, 0x63u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x01u8])
+    push_png_chunk(mut b, "IEND", [])
+    b.into_vec()
+}
+
+priv fn build_synthetic_webp(exif_tiff: [u8], with_exif_prefix: bool) -> Vec<u8> {
+    let chunks: std.bytes.Bytes = std.bytes.Bytes.with_capacity(exif_tiff.len() + 128u64)
+    // VP8X extended header (10 bytes, even)
+    chunks.push_str("VP8X")
+    chunks.push_u32_le(10u32)
+    chunks.push_bytes([0x08u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    // Odd-length chunk (3 bytes) to verify RIFF even-byte padding skip!
+    chunks.push_str("ICCP")
+    chunks.push_u32_le(3u32)
+    chunks.push_bytes([0x01u8, 0x02u8, 0x03u8, 0x00u8])
+    // XMP chunk before EXIF
+    let xmp_xml: str = "<x:xmpmeta/>"
+    chunks.push_str("XMP ")
+    chunks.push_u32_le(xmp_xml.len().to_u32())
+    chunks.push_str(xmp_xml)
+    if (xmp_xml.len() & 1u64) == 1u64 { chunks.push_byte(0u8) }
+    // EXIF chunk
+    if exif_tiff.len() > 0u64 {
+        let payload_len: u64 = exif_tiff.len() + (if with_exif_prefix { 6u64 } else { 0u64 })
+        chunks.push_str("EXIF")
+        chunks.push_u32_le(payload_len.to_u32())
+        if with_exif_prefix {
+            chunks.push_str("Exif")
+            chunks.push_byte(0u8)
+            chunks.push_byte(0u8)
+        }
+        chunks.push_bytes(exif_tiff)
+        if (payload_len & 1u64) == 1u64 { chunks.push_byte(0u8) }
+    }
+    // Dummy VP8 bitstream chunk
+    chunks.push_str("VP8 ")
+    chunks.push_u32_le(4u32)
+    chunks.push_bytes([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+
+    let riff_size: u32 = (4u64 + chunks.len()).to_u32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + chunks.len())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WEBP")
+    out.push_bytes(chunks.view_of())
+    out.into_vec()
+}
+
+priv fn build_synthetic_jpeg(exif_tiff: [u8], iptc_raw: [u8], include_xmp: bool, include_com: bool) -> Vec<u8> fails { ExifError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(exif_tiff.len() + iptc_raw.len() + 256u64)
+    // SOI
+    b.push_bytes([0xFFu8, 0xD8u8])
+    // APP0 JFIF (preserved by strip_jpeg_metadata)
+    b.push_bytes([0xFFu8, 0xE0u8, 0x00u8, 0x10u8, 0x4Au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8])
+
+    // Optional XMP APP1 placed BEFORE EXIF APP1 to verify EXIF scanner skips XMP APP1!
+    if include_xmp {
+        let xmp_body: str = "<x:xmpmeta>hello</x:xmpmeta>"
+        let seg_len: u16 = (2u64 + 29u64 + xmp_body.len()).to_u16()
+        b.push_bytes([0xFFu8, 0xE1u8])
+        b.push_u16_be(seg_len)
+        b.push_str("http://ns.adobe.com/xap/1.0/")
+        b.push_byte(0u8)
+        b.push_str(xmp_body)
+    }
+
+    // Extra 0xFF fill bytes before APP1 EXIF (valid per ITU-T T.81 B.1.1.2)
+    if exif_tiff.len() > 0u64 {
+        b.push_bytes([0xFFu8, 0xFFu8])
+        let app1: Vec<u8> = wrap_jpeg_exif_app1(exif_tiff)?
+        b.push_bytes(app1.view_of())
+    }
+
+    // APP2 ICC_PROFILE (preserved by strip_jpeg_metadata)
+    b.push_bytes([0xFFu8, 0xE2u8, 0x00u8, 0x06u8, 0x49u8, 0x43u8, 0x43u8, 0x00u8])
+
+    // APP13 Photoshop IPTC
+    if iptc_raw.len() > 0u64 {
+        let app13: Vec<u8> = wrap_jpeg_iptc_app13(iptc_raw)?
+        b.push_bytes(app13.view_of())
+    }
+
+    // COM comment segment (stripped by strip_jpeg_metadata)
+    if include_com {
+        b.push_bytes([0xFFu8, 0xFEu8, 0x00u8, 0x08u8])
+        b.push_str("secret")
+    }
+
+    // DQT + SOF0 + DHT + SOS + entropy bytes (including byte-stuffed 0xFF 0x00 and fake "Exif\0\0" inside pixels!) + EOI
+    b.push_bytes([0xFFu8, 0xDBu8, 0x00u8, 0x04u8, 0x00u8, 0x10u8])
+    b.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x00u8, 0x10u8, 0x00u8, 0x10u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8])
+    b.push_bytes([0xFFu8, 0xC4u8, 0x00u8, 0x04u8, 0x00u8, 0x01u8])
+    // SOS header (len = 8) + compressed scan data containing byte-stuffed 0xFF 0x00 and RST0 + EOI
+    b.push_bytes([0xFFu8, 0xDAu8, 0x00u8, 0x08u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x3Fu8, 0x00u8])
+    b.push_bytes([0x12u8, 0xFFu8, 0x00u8, 0x34u8, 0xFFu8, 0xD0u8, 0x56u8, 0x78u8])
+    b.push_bytes([0xFFu8, 0xD9u8])
+    b.into_vec()
+}
+
+// --- Container Tests ---
+
+test "containers: all 4 formats (JPEG, TIFF LE/BE, PNG eXIf, WebP EXIF with/without prefix) extract identical CameraSummary" {
+    let tiff_le: Vec<u8> = build_sample_camera_exif(.LittleEndian)?
+    let tiff_be: Vec<u8> = build_sample_camera_exif(.BigEndian)?
+    let iptc_meta: IptcMetadata = IptcMetadata.new()
+    iptc_meta.headline = .Some("Paulista Sunset")
+    iptc_meta.keywords.push("sao-paulo")
+    iptc_meta.keywords.push("street")
+    let iptc_bytes: Vec<u8> = encode_iptc(iptc_meta)
+
+    let jpeg: Vec<u8> = build_synthetic_jpeg(tiff_le.view_of(), iptc_bytes.view_of(), true, true)?
+    let png: Vec<u8> = build_synthetic_png(tiff_be.view_of())
+    let webp_plain: Vec<u8> = build_synthetic_webp(tiff_le.view_of(), false)
+    let webp_prefixed: Vec<u8> = build_synthetic_webp(tiff_be.view_of(), true)
+
+    assert detect_container(jpeg.view_of()) == .Jpeg
+    assert detect_container(tiff_le.view_of()) == .Tiff
+    assert detect_container(tiff_be.view_of()) == .Tiff
+    assert detect_container(png.view_of()) == .Png
+    assert detect_container(webp_plain.view_of()) == .WebP
+    assert detect_container(webp_prefixed.view_of()) == .WebP
+    assert detect_container("not an image") == .Unknown
+
+    // JPEG: XMP before EXIF is properly skipped by EXIF prober and independently located by XMP prober!
+    let xmp_sp: Span = find_xmp_payload_span(jpeg.view_of())?
+    assert std.text.from_utf8_slice(xmp_sp.slice(jpeg.view_of())?)? == "<x:xmpmeta>hello</x:xmpmeta>"
+
+    let m_jpeg: ImageMetadata = parse_metadata(jpeg.view_of())?
+    let m_tiff_le: ImageMetadata = parse_metadata(tiff_le.view_of())?
+    let m_tiff_be: ImageMetadata = parse_metadata(tiff_be.view_of())?
+    let m_png: ImageMetadata = parse_metadata(png.view_of())?
+    let m_webp1: ImageMetadata = parse_metadata(webp_plain.view_of())?
+    let m_webp2: ImageMetadata = parse_metadata(webp_prefixed.view_of())?
+
+    assert m_jpeg.container == .Jpeg
+    assert m_tiff_le.container == .Tiff
+    assert m_tiff_be.container == .Tiff
+    assert m_png.container == .Png
+    assert m_webp1.container == .WebP
+    assert m_webp2.container == .WebP
+
+    // Every container yields the exact same CameraSummary regardless of LE/BE byte order!
+    let .Some(s_jpeg) = m_jpeg.summary else { assert false; return }
+    let .Some(s_le) = m_tiff_le.summary else { assert false; return }
+    let .Some(s_be) = m_tiff_be.summary else { assert false; return }
+    let .Some(s_png) = m_png.summary else { assert false; return }
+    let .Some(s_w1) = m_webp1.summary else { assert false; return }
+    let .Some(s_w2) = m_webp2.summary else { assert false; return }
+
+    assert s_jpeg == s_le
+    assert s_le == s_be
+    assert s_be == s_png
+    assert s_png == s_w1
+    assert s_w1 == s_w2
+
+    assert s_jpeg.make == .Some("Fujifilm")
+    assert s_jpeg.model == .Some("X-T5")
+    assert s_jpeg.lens == .Some("XF35mmF1.4 R")
+    assert s_jpeg.orientation == .Some(.Rotate90CW)
+    assert s_jpeg.datetime_original == .Some("2026:12:30 14:22:10")
+    assert s_jpeg.offset_time_original == .Some("-03:00")
+    assert s_jpeg.exposure_time == .Some(Rational.new(1u32, 500u32))
+    assert s_jpeg.iso == .Some(400u32)
+    assert s_jpeg.width == .Some(7728u32)
+    assert s_jpeg.height == .Some(5152u32)
+    assert s_jpeg.artist == .Some("Leonardo Alonso")
+
+    // JPEG also extracted IPTC from APP13!
+    let .Some(ip) = m_jpeg.iptc else { assert false; return }
+    assert ip.headline == .Some("Paulista Sunset")
+    assert ip.keywords.len() == 2u64
+    assert ip.keywords[0u64] == "sao-paulo"
+    assert ip.keywords[1u64] == "street"
+
+    // WebP XMP span also found!
+    let w_xmp: Span = find_xmp_payload_span(webp_plain.view_of())?
+    assert std.text.from_utf8_slice(w_xmp.slice(webp_plain.view_of())?)? == "<x:xmpmeta/>"
+}
+
+test "containers: JPEG without EXIF stops cleanly at SOS without scanning compressed pixels" {
+    let jpeg: Vec<u8> = build_synthetic_jpeg([], [], true, true)?
+    let res: Result<Span, ExifError> = try find_exif_payload_span(jpeg.view_of())
+    assert res == .Err(.ExifNotFound)
+
+    // parse_metadata succeeds with exif: .None, summary: .None, iptc: .None
+    let m: ImageMetadata = parse_metadata(jpeg.view_of())?
+    assert m.container == .Jpeg
+    assert m.exif.is_none()
+    assert m.summary.is_none()
+    assert m.iptc.is_none()
+
+    // PNG and WebP without EXIF chunk also report ExifNotFound / empty metadata cleanly
+    let png_no_exif: Vec<u8> = build_synthetic_png([])
+    let webp_no_exif: Vec<u8> = build_synthetic_webp([], false)
+    assert (try find_exif_payload_span(png_no_exif.view_of())) == .Err(.ExifNotFound)
+    assert (try find_exif_payload_span(webp_no_exif.view_of())) == .Err(.ExifNotFound)
+}
+
+test "strip_jpeg_metadata: removes EXIF, XMP, IPTC, and COM while preserving SOI, APP0, APP2, DQT, SOF0, DHT, SOS, entropy stream, and EOI verbatim" {
+    let tiff: Vec<u8> = build_sample_camera_exif(.BigEndian)?
+    let iptc_meta: IptcMetadata = IptcMetadata.new()
+    iptc_meta.byline = .Some("Private Photographer")
+    iptc_meta.city = .Some("Secret Location")
+    let iptc_raw: Vec<u8> = encode_iptc(iptc_meta)
+
+    let full_jpeg: Vec<u8> = build_synthetic_jpeg(tiff.view_of(), iptc_raw.view_of(), true, true)?
+    let clean_expected: Vec<u8> = build_synthetic_jpeg([], [], false, false)?
+    let stripped: Vec<u8> = strip_jpeg_metadata(full_jpeg.view_of())?
+
+    // Byte-for-byte identity with the metadata-free JPEG!
+    assert stripped == clean_expected
+
+    // Confirm zero EXIF, XMP, or IPTC remain
+    assert (try find_exif_payload_span(stripped.view_of())) == .Err(.ExifNotFound)
+    assert (try find_xmp_payload_span(stripped.view_of())) == .Err(.XmpNotFound)
+    assert (try find_iptc_payload_span(stripped.view_of())) == .Err(.IptcNotFound)
+
+    // Confirm SOI at start and EOI at end
+    assert stripped[0u64] == 0xFFu8 && stripped[1u64] == 0xD8u8
+    assert stripped[stripped.len() - 2u64] == 0xFFu8 && stripped[stripped.len() - 1u64] == 0xD9u8
+
+    // Confirm stripped JPEG is idempotent
+    assert strip_jpeg_metadata(stripped.view_of())? == stripped
+}
+
+test "containers: malformed and truncated JPEG, PNG, and WebP fail safely without trapping" {
+    // Empty input
+    assert (try find_exif_payload_span([])) == .Err(.Empty)
+    assert (try strip_jpeg_metadata([])) == .Err(.Empty)
+
+    // Truncated JPEG marker / length / payload / SOS
+    let trunc_j1: [u8; 3] = [0xFFu8, 0xD8u8, 0xFFu8]
+    assert (try find_exif_payload_span(trunc_j1)).is_err()
+    let trunc_j2: [u8; 5] = [0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8, 0x00u8]
+    assert (try find_exif_payload_span(trunc_j2)).is_err()
+    let bad_len_j: [u8; 6] = [0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8, 0x00u8, 0x01u8]
+    assert (try find_exif_payload_span(bad_len_j)) == .Err(.InvalidContainer { at: 4u64 })
+    let trunc_sos: [u8; 6] = [0xFFu8, 0xD8u8, 0xFFu8, 0xDAu8, 0x00u8, 0x10u8]
+    assert (try strip_jpeg_metadata(trunc_sos)).is_err()
+
+    // PNG chunk length overflow (0xFFFFFFFF) and truncated chunk
+    let png_overflow: [u8; 20] = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x65u8, 0x58u8, 0x49u8, 0x66u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert (try find_exif_payload_span(png_overflow)) == .Err(.InvalidContainer { at: 8u64 })
+
+    let png_trunc_chunk: [u8; 20] = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x65u8, 0x58u8, 0x49u8, 0x66u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert (try find_exif_payload_span(png_trunc_chunk)).is_err()
+
+    // WebP RIFF size overflow and sub-chunk size overflow
+    let webp_riff_overflow: [u8; 16] = [
+        0x52u8, 0x49u8, 0x46u8, 0x46u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x57u8, 0x45u8, 0x42u8, 0x50u8, 0x45u8, 0x58u8, 0x49u8, 0x46u8,
+    ]
+    assert (try find_exif_payload_span(webp_riff_overflow)).is_err()
+
+    let webp_chunk_overflow: [u8; 20] = [
+        0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8,
+        0x57u8, 0x45u8, 0x42u8, 0x50u8, 0x45u8, 0x58u8, 0x49u8, 0x46u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8,
+    ]
+    assert (try find_exif_payload_span(webp_chunk_overflow)).is_err()
+}
+
+test "containers: JPEG EXIF scanner never crosses SOS even if fake APP1 Exif bytes appear inside scan data" {
+    let fake_tiff: Vec<u8> = build_sample_camera_exif(.LittleEndian)?
+    let fake_app1: Vec<u8> = wrap_jpeg_exif_app1(fake_tiff.view_of())?
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([0xFFu8, 0xD8u8]) // SOI
+    b.push_bytes([0xFFu8, 0xEEu8, 0x00u8, 0x0Eu8, 0x41u8, 0x64u8, 0x6Fu8, 0x62u8, 0x65u8, 0x00u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]) // APP14 Adobe
+    b.push_bytes([0xFFu8, 0xDDu8, 0x00u8, 0x04u8, 0x00u8, 0x08u8]) // DRI
+    b.push_bytes([0xFFu8, 0xDAu8, 0x00u8, 0x08u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x3Fu8, 0x00u8]) // SOS
+    // Put a fake APP1 EXIF segment AFTER SOS (inside compressed entropy payload)
+    b.push_bytes(fake_app1.view_of())
+    b.push_bytes([0xFFu8, 0xD9u8]) // EOI
+
+    let jpeg: Vec<u8> = b.into_vec()
+    assert (try find_exif_payload_span(jpeg.view_of())) == .Err(.ExifNotFound)
+    // strip_jpeg_metadata preserves APP14, DRI, SOS, and everything after SOS byte-for-byte
+    assert strip_jpeg_metadata(jpeg.view_of())? == jpeg
+}
+

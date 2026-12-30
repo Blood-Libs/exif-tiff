@@ -1,0 +1,457 @@
+/// Deep TIFF 6.0 / EXIF 2.32 / GPS WGS84 / Orientation / UserComment / JSON / Anti-DoS unit tests.
+namespace exif_tiff
+
+// --- All 12 TIFF 6.0 Field Types (LE & BE) + Inline (<=4B) vs Indirect (>4B) ---
+
+priv fn build_all_12_types_exif(order: ByteOrder) -> TiffExif {
+    let ex: TiffExif = TiffExif.new(order)
+    // Inline <= 4B cases AND indirect > 4B cases across all 12 TIFF field types:
+    // 1. Byte: inline (3B) and indirect (6B)
+    ex.push(.Ifd0, 0x7001u16, .Byte([1u8, 2u8, 255u8]))
+    ex.push(.Ifd0, 0x7002u16, .Byte([10u8, 20u8, 30u8, 40u8, 50u8, 60u8]))
+    // 2. Ascii: inline (3B "AB\0", 4B "ABC\0") and indirect (>4B, plus multi-string)
+    ex.push(.Ifd0, 0x7003u16, .Ascii(["AB"]))
+    ex.push(.Ifd0, 0x7004u16, .Ascii(["ABC"]))
+    ex.push(.Ifd0, 0x7005u16, .Ascii(["Canon EOS R5"]))
+    ex.push(.Ifd0, 0x7006u16, .Ascii(["First", "Second"]))
+    // 3. Short: inline (1x u16 = 2B, 2x u16 = 4B) and indirect (3x u16 = 6B)
+    ex.push(.Ifd0, 0x7007u16, .Short([0x1234u16]))
+    ex.push(.Ifd0, 0x7008u16, .Short([0x0102u16, 0xFEFFu16]))
+    ex.push(.Ifd0, 0x7009u16, .Short([100u16, 200u16, 300u16]))
+    // 4. Long: inline (1x u32 = 4B) and indirect (2x u32 = 8B)
+    ex.push(.Ifd0, 0x700Au16, .Long([0xDEAD_BEEFu32]))
+    ex.push(.Ifd0, 0x700Bu16, .Long([1u32, 4_000_000_000u32]))
+    // 5. Rational: always indirect (8B each)
+    ex.push(.Ifd0, 0x700Cu16, .Rational([Rational.new(1u32, 4000u32), Rational.new(500u32, 10u32)]))
+    // 6. SByte: inline (3B) and indirect (5B)
+    ex.push(.Ifd0, 0x700Du16, .SByte([-128i8, 0i8, 127i8]))
+    ex.push(.Ifd0, 0x700Eu16, .SByte([-10i8, -5i8, 0i8, 5i8, 10i8]))
+    // 7. Undefined: inline (4B, like ExifVersion "0232") and indirect (6B)
+    ex.push(.Ifd0, 0x700Fu16, .Undefined([0x30u8, 0x32u8, 0x33u8, 0x32u8]))
+    ex.push(.Ifd0, 0x7010u16, .Undefined([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0xCAu8, 0xFEu8]))
+    // 8. SShort: inline (1x i16, 2x i16) and indirect (3x i16)
+    ex.push(.Ifd0, 0x7011u16, .SShort([-12345i16]))
+    ex.push(.Ifd0, 0x7012u16, .SShort([-32768i16, 32767i16]))
+    ex.push(.Ifd0, 0x7013u16, .SShort([-1i16, 0i16, 1i16]))
+    // 9. SLong: inline (1x i32) and indirect (2x i32)
+    ex.push(.Ifd0, 0x7014u16, .SLong([-1_234_567i32]))
+    ex.push(.Ifd0, 0x7015u16, .SLong([-2_000_000_000i32, 2_000_000_000i32]))
+    // 10. SRational: always indirect (8B each)
+    ex.push(.Ifd0, 0x7016u16, .SRational([SRational.new(-2i32, 3i32), SRational.new(10i32, 3i32)]))
+    // 11. Float (f32): inline (1x f32 = 4B) and indirect (2x f32 = 8B)
+    ex.push(.Ifd0, 0x7017u16, .Float([3.5f32]))
+    ex.push(.Ifd0, 0x7018u16, .Float([-1.25f32, 42.75f32]))
+    // 12. Double (f64): always indirect (8B each)
+    ex.push(.Ifd0, 0x7019u16, .Double([-23.5505, 139.6503]))
+
+    // Sub-IFDs: ExifIFD + InteropIFD + IFD1 thumbnail
+    ex.push(.ExifIfd, TAG_EXIF_VERSION, .Undefined([0x30u8, 0x32u8, 0x33u8, 0x32u8]))
+    ex.push(.ExifIfd, TAG_EXPOSURE_BIAS_VALUE, .SRational([SRational.new(-1i32, 3i32)]))
+    ex.push(.InteropIfd, TAG_INTEROP_INDEX, .Ascii(["R98"]))
+    ex.push(.InteropIfd, TAG_INTEROP_VERSION, .Undefined([0x30u8, 0x31u8, 0x30u8, 0x30u8]))
+    ex.push(.Ifd1, TAG_COMPRESSION, .Short([6u16]))
+    ex.push(.Ifd1, TAG_JPEG_INTERCHANGE_FORMAT_LENGTH, .Long([4096u32]))
+    ex
+}
+
+test "tiff: all 12 field types and inline (<=4B) vs indirect (>4B) roundtrip identically in Little-Endian (II) and Big-Endian (MM)" {
+    let orders: [ByteOrder; 2] = [.LittleEndian, .BigEndian]
+    for oi in 0u64..2u64 {
+        let ord: ByteOrder = orders[oi]
+        let orig: TiffExif = build_all_12_types_exif(ord)
+        let bytes: Vec<u8> = encode_tiff_exif(orig, ord)?
+
+        // Verify TIFF header magic matches byte order
+        if ord == .LittleEndian {
+            assert bytes[0u64] == 0x49u8 && bytes[1u64] == 0x49u8 && bytes[2u64] == 0x2Au8 && bytes[3u64] == 0x00u8
+        } else {
+            assert bytes[0u64] == 0x4Du8 && bytes[1u64] == 0x4Du8 && bytes[2u64] == 0x00u8 && bytes[3u64] == 0x2Au8
+        }
+
+        let parsed: TiffExif = parse_tiff(bytes.view_of())?
+        assert parsed.byte_order == ord
+
+        // Verify every single original entry decoded identically!
+        for i in 0u64..orig.entries.len() {
+            if orig.entries.get_view(i) is .Some(want) {
+                let got: Option<IfdEntry> = parsed.find(want.ifd, want.tag)
+                assert got == .Some(want.to_owned())
+            }
+        }
+
+        // Verify InteropIFD and IFD1 were traversed!
+        assert parsed.get_str(.InteropIfd, TAG_INTEROP_INDEX) == .Some("R98")
+        assert parsed.get_u16(.Ifd1, TAG_COMPRESSION) == .Some(6u16)
+        assert parsed.get_u32(.Ifd1, TAG_JPEG_INTERCHANGE_FORMAT_LENGTH) == .Some(4096u32)
+
+        // Verify left-justified Big-Endian inline SHORT storage directly on raw bytes:
+        // In BE, tag 0x7007 (single Short 0x1234) must sit in bytes [8..10) = 0x12 0x34, followed by 0x00 0x00!
+        if ord == .BigEndian {
+            // Confirm parsing a hand-crafted BE inline Short works with left-justified layout.
+            let raw_be: [u8; 26] = [
+                0x4Du8, 0x4Du8, 0x00u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0x08u8, // MM, 42, IFD0@8
+                0x00u8, 0x01u8, // 1 entry
+                0x01u8, 0x12u8, // Tag 0x0112 (Orientation)
+                0x00u8, 0x03u8, // Type 3 (SHORT)
+                0x00u8, 0x00u8, 0x00u8, 0x01u8, // Count 1
+                0x00u8, 0x06u8, 0x00u8, 0x00u8, // Left-justified BE Short = 6 (NOT right-justified!)
+                0x00u8, 0x00u8, 0x00u8, 0x00u8, // next IFD = 0
+            ]
+            let p_be: TiffExif = parse_tiff(raw_be)?
+            assert p_be.get_u16(.Ifd0, TAG_ORIENTATION) == .Some(6u16)
+        }
+    }
+}
+
+test "orientation: all 8 EXIF orientations (1..=8) report exact code, rotation_degrees, is_mirrored, and swaps_dimensions" {
+    let expected_deg: [u16; 8] = [0u16, 0u16, 180u16, 180u16, 270u16, 90u16, 90u16, 270u16]
+    let expected_mir: [bool; 8] = [false, true, false, true, true, false, true, false]
+    let expected_swp: [bool; 8] = [false, false, false, false, true, true, true, true]
+
+    for code in 1u16..=8u16 {
+        let .Some(o) = Orientation.from_code(code) else { assert false; return }
+        let idx: u64 = (code - 1u16).to_u64()
+        assert o.to_code() == code
+        assert o.rotation_degrees() == expected_deg[idx]
+        assert o.is_mirrored() == expected_mir[idx]
+        assert o.swaps_dimensions() == expected_swp[idx]
+    }
+
+    assert Orientation.from_code(0u16).is_none()
+    assert Orientation.from_code(9u16).is_none()
+
+    // Invalid orientation in IFD0 fails cleanly in summarize_camera
+    let bad: TiffExif = TiffExif.new(.LittleEndian)
+    bad.push(.Ifd0, TAG_ORIENTATION, .Short([9u16]))
+    assert (try summarize_camera(bad)) == .Err(.InvalidOrientation { value: 9u16 })
+}
+
+test "gps: São Paulo (S/W), Tokyo (N/E), and Dead Sea (below sea level altitude_ref=1) decode accurately" {
+    // 1. São Paulo (-23.5505°, -46.6333°, alt +760.0 m)
+    let ex_sp: TiffExif = TiffExif.new(.LittleEndian)
+    let sp: GpsInfo = GpsInfo {
+        latitude: -23.5505,
+        longitude: -46.6333,
+        altitude_m: .Some(760.0),
+        timestamp_utc: .Some("14:30:05"),
+        datestamp: .Some("2026:12:30"),
+        speed: .Some(32.5),
+        speed_ref: .Some("K"),
+        img_direction: .Some(270.5),
+        img_direction_ref: .Some("T"),
+    }
+    append_gps_to_exif(sp, mut ex_sp)?
+    let sp_parsed: TiffExif = parse_tiff(encode_tiff_exif(ex_sp, .LittleEndian)?.view_of())?
+    let .Some(g_sp) = extract_gps(sp_parsed)? else { assert false; return }
+    assert std.f64.abs(g_sp.latitude - (-23.5505)) < 1.0e-7
+    assert std.f64.abs(g_sp.longitude - (-46.6333)) < 1.0e-7
+    assert g_sp.altitude_m == .Some(760.0)
+    assert g_sp.timestamp_utc == .Some("14:30:05")
+    assert g_sp.datestamp == .Some("2026:12:30")
+    assert g_sp.speed == .Some(32.5)
+    assert g_sp.speed_ref == .Some("K")
+    assert g_sp.img_direction == .Some(270.5)
+    assert g_sp.img_direction_ref == .Some("T")
+
+    // 2. Tokyo (+35.6762°, +139.6503°, alt +40.0 m) in Big-Endian
+    let ex_tyo: TiffExif = TiffExif.new(.BigEndian)
+    let tyo: GpsInfo = GpsInfo {
+        latitude: 35.6762,
+        longitude: 139.6503,
+        altitude_m: .Some(40.0),
+        timestamp_utc: .Some("03:15:45"),
+        datestamp: .Some("2026:12:30"),
+        speed: .None,
+        speed_ref: .None,
+        img_direction: .Some(45.0),
+        img_direction_ref: .Some("M"),
+    }
+    append_gps_to_exif(tyo, mut ex_tyo)?
+    let tyo_parsed: TiffExif = parse_tiff(encode_tiff_exif(ex_tyo, .BigEndian)?.view_of())?
+    let .Some(g_tyo) = extract_gps(tyo_parsed)? else { assert false; return }
+    assert std.f64.abs(g_tyo.latitude - 35.6762) < 1.0e-7
+    assert std.f64.abs(g_tyo.longitude - 139.6503) < 1.0e-7
+    assert g_tyo.altitude_m == .Some(40.0)
+    assert g_tyo.timestamp_utc == .Some("03:15:45")
+    assert g_tyo.img_direction_ref == .Some("M")
+
+    // 3. Dead Sea (+31.5590°, +35.4732°, altitude BELOW sea level: -430.5 m via GPSAltitudeRef = 1)
+    let ex_ds: TiffExif = TiffExif.new(.LittleEndian)
+    let ds: GpsInfo = GpsInfo {
+        latitude: 31.5590,
+        longitude: 35.4732,
+        altitude_m: .Some(-430.5),
+        timestamp_utc: .None,
+        datestamp: .None,
+        speed: .None,
+        speed_ref: .None,
+        img_direction: .None,
+        img_direction_ref: .None,
+    }
+    append_gps_to_exif(ds, mut ex_ds)?
+    let ds_parsed: TiffExif = parse_tiff(encode_tiff_exif(ex_ds, .LittleEndian)?.view_of())?
+    // Verify GPSAltitudeRef was encoded as 1 (below sea level)
+    assert ds_parsed.get_u16(.GpsIfd, TAG_GPS_ALTITUDE_REF) == .Some(1u16)
+    let .Some(g_ds) = extract_gps(ds_parsed)? else { assert false; return }
+    assert std.f64.abs(g_ds.latitude - 31.5590) < 1.0e-7
+    assert std.f64.abs(g_ds.longitude - 35.4732) < 1.0e-7
+    assert g_ds.altitude_m == .Some(-430.5)
+
+    // Out-of-range latitude (> 90°) must fail with InvalidGpsCoordinate
+    let bad_gps: TiffExif = TiffExif.new(.LittleEndian)
+    bad_gps.push(.GpsIfd, TAG_GPS_LATITUDE_REF, .Ascii(["N"]))
+    bad_gps.push(.GpsIfd, TAG_GPS_LATITUDE, .Rational([Rational.new(95u32, 1u32), Rational.new(0u32, 1u32), Rational.new(0u32, 1u32)]))
+    bad_gps.push(.GpsIfd, TAG_GPS_LONGITUDE_REF, .Ascii(["E"]))
+    bad_gps.push(.GpsIfd, TAG_GPS_LONGITUDE, .Rational([Rational.new(10u32, 1u32), Rational.new(0u32, 1u32), Rational.new(0u32, 1u32)]))
+    assert (try extract_gps(bad_gps)) == .Err(.InvalidGpsCoordinate)
+}
+
+test "user_comment: decodes ASCII, UNICODE (UTF-16LE & UTF-16BE), JIS, and Undefined EXIF headers" {
+    // ASCII\0\0\0 + "Hello EXIF!\0"
+    let raw_ascii: [u8; 20] = [
+        0x41u8, 0x53u8, 0x43u8, 0x49u8, 0x49u8, 0u8, 0u8, 0u8,
+        0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x20u8, 0x45u8, 0x58u8, 0x49u8, 0x46u8, 0x21u8, 0u8,
+    ]
+    let uc_a: UserComment = parse_user_comment(raw_ascii, .LittleEndian)
+    assert uc_a.encoding == .Ascii
+    assert uc_a.text == "Hello EXIF!"
+
+    // UNICODE\0 + UTF-16BE "Café" (0043 0061 0066 00E9)
+    let raw_ube: [u8; 16] = [
+        0x55u8, 0x4Eu8, 0x49u8, 0x43u8, 0x4Fu8, 0x44u8, 0x45u8, 0u8,
+        0x00u8, 0x43u8, 0x00u8, 0x61u8, 0x00u8, 0x66u8, 0x00u8, 0xE9u8,
+    ]
+    let uc_ube: UserComment = parse_user_comment(raw_ube, .BigEndian)
+    assert uc_ube.encoding == .Unicode
+    assert uc_ube.text == "Café"
+
+    // UNICODE\0 + UTF-16LE "Olá" (4F00 6C00 E100)
+    let raw_ule: [u8; 14] = [
+        0x55u8, 0x4Eu8, 0x49u8, 0x43u8, 0x4Fu8, 0x44u8, 0x45u8, 0u8,
+        0x4Fu8, 0x00u8, 0x6Cu8, 0x00u8, 0xE1u8, 0x00u8,
+    ]
+    let uc_ule: UserComment = parse_user_comment(raw_ule, .LittleEndian)
+    assert uc_ule.encoding == .Unicode
+    assert uc_ule.text == "Olá"
+
+    // JIS\0\0\0\0\0 + "JIS"
+    let raw_jis: [u8; 11] = [0x4Au8, 0x49u8, 0x53u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x4Au8, 0x49u8, 0x53u8]
+    let uc_j: UserComment = parse_user_comment(raw_jis, .LittleEndian)
+    assert uc_j.encoding == .Jis
+    assert uc_j.text == "JIS"
+
+    // End-to-end inside CameraSummary
+    let ex: TiffExif = TiffExif.new(.BigEndian)
+    let uv: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..16u64 { uv.push(raw_ube[i]) }
+    ex.push(.ExifIfd, TAG_USER_COMMENT, .Undefined(uv))
+    let sum: CameraSummary = summarize_camera(parse_tiff(encode_tiff_exif(ex, .BigEndian)?.view_of())?)?
+    assert sum.user_comment == .Some("Café")
+}
+
+test "tags: dictionary covers all 32 GPS tags (0x0000..=0x001F), EXIF 2.32 tags, Interop tags, and JSON export" {
+    for t in 0x0000u16..=0x001Fu16 {
+        assert tag_name(.GpsIfd, t).is_some()
+    }
+    assert tag_name(.Ifd0, TAG_MAKE) == .Some("Make")
+    assert tag_name(.Ifd0, TAG_ORIENTATION) == .Some("Orientation")
+    assert tag_name(.ExifIfd, TAG_LENS_MODEL) == .Some("LensModel")
+    assert tag_name(.ExifIfd, TAG_OFFSET_TIME_ORIGINAL) == .Some("OffsetTimeOriginal")
+    assert tag_name(.InteropIfd, TAG_INTEROP_INDEX) == .Some("InteroperabilityIndex")
+    assert tag_display_name(.Ifd0, 0xBEEFu16) == "Tag(0xBEEF)"
+
+    // JSON export produces valid RFC 8259 JSON even with non-finite floats or den==0 rationals
+    let ex: TiffExif = TiffExif.new(.LittleEndian)
+    ex.push(.Ifd0, TAG_MAKE, .Ascii(["Leica"]))
+    ex.push(.ExifIfd, TAG_EXPOSURE_TIME, .Rational([Rational.new(1u32, 0u32)]))
+    ex.push(.Ifd0, 0x7777u16, .Double([std.f64.INFINITY, std.f64.NAN, 1.5]))
+    let bytes: Vec<u8> = encode_tiff_exif(ex, .LittleEndian)?
+    let meta: ImageMetadata = parse_metadata(bytes.view_of())?
+    let json_s: str = to_json(meta)
+    let parsed_json: std.json.Value = std.json.Value.parse(json_s)?
+    assert parsed_json.is_object()
+}
+
+test "anti-dos: rejects IFD self-loop, cross-IFD cycle, out-of-bounds ExifIFD pointer, count 0xFFFFFFFF, zero denominator, and bad headers" {
+    // 1. Self-loop IFD0: next_ifd_offset points back to offset 8 (self!)
+    let self_loop: [u8; 14] = [
+        0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, // II, 42, IFD0@8
+        0x00u8, 0x00u8, // 0 entries
+        0x08u8, 0x00u8, 0x00u8, 0x00u8, // next_ifd = 8 (CYCLE!)
+    ]
+    assert (try parse_tiff(self_loop)) == .Err(.IfdCycleDetected { offset: 8u64 })
+
+    // 2. ExifIFD pointer points back to IFD0 (sub-IFD cycle!)
+    let sub_cycle: [u8; 26] = [
+        0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, // 1 entry
+        0x69u8, 0x87u8, // TAG_EXIF_IFD_POINTER (0x8769)
+        0x04u8, 0x00u8, // LONG
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, // count = 1
+        0x08u8, 0x00u8, 0x00u8, 0x00u8, // offset = 8 (CYCLE to IFD0!)
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert (try parse_tiff(sub_cycle)) == .Err(.IfdCycleDetected { offset: 8u64 })
+
+    // 3. ExifIFD pointer out of bounds (0x00001000 in 26-byte buffer)
+    let oob_exif: [u8; 26] = [
+        0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8,
+        0x69u8, 0x87u8, // TAG_EXIF_IFD_POINTER
+        0x04u8, 0x00u8, // LONG
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x10u8, 0x00u8, 0x00u8, // offset = 4096 (OOB!)
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert (try parse_tiff(oob_exif)) == .Err(.InvalidIfdOffset { offset: 4096u64 })
+
+    // 4. Gigantic count = 0xFFFFFFFF (SizeOverflow guard)
+    let huge_count: [u8; 26] = [
+        0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8,
+        0x0Fu8, 0x01u8, // TAG_MAKE
+        0x05u8, 0x00u8, // RATIONAL (8 bytes each)
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, // count = 0xFFFFFFFF!
+        0x1Au8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert (try parse_tiff(huge_count)) == .Err(.SizeOverflow { tag: 0x010Fu16 })
+
+    // 5. Rational & SRational with denominator 0 never divide-by-zero / trap
+    let r0: Rational = Rational.new(10u32, 0u32)
+    let sr0: SRational = SRational.new(-5i32, 0i32)
+    assert r0.to_f64().is_none()
+    assert r0.to_f64_or_zero() == 0.0
+    assert sr0.to_f64().is_none()
+    assert sr0.to_f64_or_zero() == 0.0
+    assert (try dms_to_decimal(Rational.new(23u32, 0u32), Rational.new(0u32, 1u32), Rational.new(0u32, 1u32), false)) == .Err(.InvalidGpsCoordinate)
+
+    // 6. Unknown TIFF field type, bad byte order, bad magic
+    let bad_type: [u8; 26] = [
+        0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8,
+        0x0Fu8, 0x01u8,
+        0x63u8, 0x00u8, // type_code = 99
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert (try parse_tiff(bad_type)) == .Err(.UnknownFieldType { tag: 0x010Fu16, type_code: 99u16 })
+
+    let bad_bo: [u8; 8] = [0x58u8, 0x58u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try parse_tiff(bad_bo)) == .Err(.InvalidByteOrder { at: 0u64 })
+
+    let bad_magic: [u8; 8] = [0x49u8, 0x49u8, 0x2Bu8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8]
+    assert (try parse_tiff(bad_magic)) == .Err(.InvalidTiffMagic { found: 43u16 })
+
+    // 7. IFD offset pointing inside the 8-byte TIFF header (offset = 4)
+    let hdr_ifd: [u8; 16] = [0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try parse_tiff(hdr_ifd)) == .Err(.InvalidIfdOffset { offset: 4u64 })
+
+    // 8. IFD1 -> IFD0 cross-IFD cycle
+    let cross_cycle: [u8; 20] = [
+        0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, // IFD0 @ 8
+        0x00u8, 0x00u8, 0x0Eu8, 0x00u8, 0x00u8, 0x00u8, // IFD0: 0 entries, next -> 14 (IFD1)
+        0x00u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, // IFD1 @ 14: 0 entries, next -> 8 (CYCLE!)
+    ]
+    assert (try parse_tiff(cross_cycle)) == .Err(.IfdCycleDetected { offset: 8u64 })
+
+    // 9. ValueOutOfBounds for indirect >4B value pointing past EOF
+    let val_oob: [u8; 26] = [
+        0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8,
+        0x0Fu8, 0x01u8, // TAG_MAKE
+        0x02u8, 0x00u8, // ASCII
+        0x10u8, 0x00u8, 0x00u8, 0x00u8, // count = 16 (>4B indirect)
+        0x20u8, 0x00u8, 0x00u8, 0x00u8, // offset = 32 (past 26B EOF!)
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert (try parse_tiff(val_oob)) == .Err(.ValueOutOfBounds { tag: 0x010Fu16, offset: 32u64, size: 16u64 })
+
+    // 10. Custom anti-DoS ParseLimits: EntryLimitExceeded and IfdLimitExceeded
+    let valid_sample: Vec<u8> = build_sample_camera_exif(.LittleEndian)?
+    let tight_entries: ParseLimits = ParseLimits { max_ifds: 16u64, max_entries: 3u64, max_value_bytes: 1024u64 }
+    assert (try parse_tiff_with_limits(valid_sample.view_of(), tight_entries)) == .Err(.EntryLimitExceeded { limit: 3u64 })
+    let tight_ifds: ParseLimits = ParseLimits { max_ifds: 1u64, max_entries: 1024u64, max_value_bytes: 1024u64 }
+    assert (try parse_tiff_with_limits(valid_sample.view_of(), tight_ifds)) == .Err(.IfdLimitExceeded { limit: 1u64 })
+}
+
+test "edge-cases: GPS extremes, DMS carry rollover, BOM-overridden UserComment, inline padding garbage, and CameraSummary fallbacks" {
+    // 1. GPS DMS rollover near 60 seconds: 23.99999999° must carry cleanly to 24° 0' 0" (never 23° 59' 60"!)
+    let (d, m, s, neg): (Rational, Rational, Rational, bool) = decimal_to_dms(23.99999999)?
+    assert !neg && d.num == 24u32 && m.num == 0u32 && s.num == 0u32
+
+    // Exact poles and antimeridian
+    let poles: [(f64, f64); 4] = [(0.0, 0.0), (90.0, 180.0), (-90.0, -180.0), (-0.0001, 0.0001)]
+    for i in 0u64..4u64 {
+        let ex_p: TiffExif = TiffExif.new(.LittleEndian)
+        let gp: GpsInfo = GpsInfo {
+            latitude: poles[i].0,
+            longitude: poles[i].1,
+            altitude_m: .None,
+            timestamp_utc: .None,
+            datestamp: .None,
+            speed: .None,
+            speed_ref: .None,
+            img_direction: .None,
+            img_direction_ref: .None,
+        }
+        append_gps_to_exif(gp, mut ex_p)?
+        let .Some(got) = extract_gps(parse_tiff(encode_tiff_exif(ex_p, .LittleEndian)?.view_of())?)? else { assert false; return }
+        assert std.f64.abs(got.latitude - poles[i].0) < 1.0e-7
+        assert std.f64.abs(got.longitude - poles[i].1) < 1.0e-7
+    }
+
+    // Fractional GPS timestamp formatting ("12:34:56.789")
+    let ex_ts: TiffExif = TiffExif.new(.BigEndian)
+    ex_ts.push(.GpsIfd, TAG_GPS_LATITUDE_REF, .Ascii(["N"]))
+    ex_ts.push(.GpsIfd, TAG_GPS_LATITUDE, .Rational([Rational.new(10u32, 1u32), Rational.new(0u32, 1u32), Rational.new(0u32, 1u32)]))
+    ex_ts.push(.GpsIfd, TAG_GPS_LONGITUDE_REF, .Ascii(["E"]))
+    ex_ts.push(.GpsIfd, TAG_GPS_LONGITUDE, .Rational([Rational.new(20u32, 1u32), Rational.new(0u32, 1u32), Rational.new(0u32, 1u32)]))
+    ex_ts.push(.GpsIfd, TAG_GPS_TIME_STAMP, .Rational([Rational.new(12u32, 1u32), Rational.new(34u32, 1u32), Rational.new(56789u32, 1000u32)]))
+    let .Some(g_ts) = extract_gps(ex_ts)? else { assert false; return }
+    assert g_ts.timestamp_utc == .Some("12:34:56.789")
+
+    // Invalid hemisphere ref rejects cleanly
+    let bad_ref: TiffExif = TiffExif.new(.LittleEndian)
+    bad_ref.push(.GpsIfd, TAG_GPS_LATITUDE_REF, .Ascii(["X"]))
+    bad_ref.push(.GpsIfd, TAG_GPS_LATITUDE, .Rational([Rational.new(10u32, 1u32), Rational.new(0u32, 1u32), Rational.new(0u32, 1u32)]))
+    bad_ref.push(.GpsIfd, TAG_GPS_LONGITUDE_REF, .Ascii(["E"]))
+    bad_ref.push(.GpsIfd, TAG_GPS_LONGITUDE, .Rational([Rational.new(10u32, 1u32), Rational.new(0u32, 1u32), Rational.new(0u32, 1u32)]))
+    assert (try extract_gps(bad_ref)) == .Err(.InvalidGpsCoordinate)
+
+    // 2. UserComment UNICODE with explicit UTF-16LE BOM inside Big-Endian TIFF
+    let bom_le: [u8; 14] = [
+        0x55u8, 0x4Eu8, 0x49u8, 0x43u8, 0x4Fu8, 0x44u8, 0x45u8, 0u8,
+        0xFFu8, 0xFEu8, // UTF-16LE BOM overrides Big-Endian TIFF byte order!
+        0x4Fu8, 0x00u8, 0x4Bu8, 0x00u8, // "OK"
+    ]
+    assert decode_user_comment(bom_le, .BigEndian) == "OK"
+
+    // 3. Inline <=4B value ignores non-zero trailing garbage in unused bytes [2..4)
+    let dirty_inline: [u8; 26] = [
+        0x4Du8, 0x4Du8, 0x00u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0x08u8,
+        0x00u8, 0x01u8,
+        0x01u8, 0x12u8, // Orientation
+        0x00u8, 0x03u8, // SHORT
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x03u8, 0xDEu8, 0xADu8, // Short = 3 + garbage 0xDEAD in unused tail bytes
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert parse_tiff(dirty_inline)?.get_u16(.Ifd0, TAG_ORIENTATION) == .Some(3u16)
+
+    // 4. CameraSummary fallbacks: ImageWidth/ImageLength (IFD0) and ISOSpeed (0x8833)
+    let fb: TiffExif = TiffExif.new(.LittleEndian)
+    fb.push(.Ifd0, TAG_IMAGE_WIDTH, .Long([1920u32]))
+    fb.push(.Ifd0, TAG_IMAGE_LENGTH, .Long([1080u32]))
+    fb.push(.ExifIfd, TAG_ISO_SPEED, .Long([3200u32]))
+    let sum_fb: CameraSummary = summarize_camera(fb)?
+    assert sum_fb.width == .Some(1920u32)
+    assert sum_fb.height == .Some(1080u32)
+    assert sum_fb.iso == .Some(3200u32)
+
+    // 5. SRational extreme signed arithmetic (i32.MIN / -1) safely converts to f64 without integer overflow trap
+    let extreme_sr: SRational = SRational.new(std.i32.MIN, -1i32)
+    assert extreme_sr.to_f64() == .Some(2147483648.0)
+}
+

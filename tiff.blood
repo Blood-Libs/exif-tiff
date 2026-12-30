@@ -1,0 +1,1164 @@
+/// TIFF 6.0 / EXIF 2.32 (JEITA CP-3451C) IFD parser and binary encoder supporting both
+/// Little-Endian (`II`) and Big-Endian (`MM`), all 12 standard TIFF field types,
+/// left-justified inline (`<= 4B`) vs indirect (`> 4B`) values, sub-IFD traversal
+/// (`Ifd0`, `Ifd1`, `ExifIfd`, `GpsIfd`, `InteropIfd`), and anti-DoS cycle/bounds guards.
+namespace exif_tiff
+
+/// Default maximum number of IFD tables traversed in a single TIFF/EXIF block.
+pub const DEFAULT_MAX_IFDS: u64 = 16u64
+/// Default maximum cumulative IFD entries parsed across all IFDs in a TIFF/EXIF block.
+pub const DEFAULT_MAX_ENTRIES: u64 = 1024u64
+/// Default maximum byte size of a single tag value payload (1 MiB anti-DoS ceiling).
+pub const DEFAULT_MAX_VALUE_BYTES: u64 = 1_048_576u64
+
+/// Byte order declared in the 2-byte TIFF header (`"II"` or `"MM"`).
+@derive(Copy, Eq, Show)
+pub enum ByteOrder {
+    /// Intel Little-Endian (`"II"`, `0x49 0x49`).
+    LittleEndian,
+    /// Motorola Big-Endian (`"MM"`, `0x4D 0x4D`).
+    BigEndian,
+}
+
+/// Return the 2-character TIFF header tag (`"II"` or `"MM"`).
+pub fn ByteOrder.code(order: ByteOrder) -> str {
+    match order {
+        .LittleEndian => "II",
+        .BigEndian => "MM",
+    }
+}
+
+/// Return a human-readable name (`"little_endian"` or `"big_endian"`).
+pub fn ByteOrder.name(order: ByteOrder) -> str {
+    match order {
+        .LittleEndian => "little_endian",
+        .BigEndian => "big_endian",
+    }
+}
+
+/// Logical Image File Directory (IFD) identifier within a TIFF/EXIF hierarchy.
+@derive(Copy, Eq, Show)
+pub enum IfdId {
+    /// Primary image directory (IFD0).
+    Ifd0,
+    /// Thumbnail / secondary image directory (IFD1).
+    Ifd1,
+    /// EXIF sub-IFD referenced by IFD0 tag `0x8769`.
+    ExifIfd,
+    /// GPS sub-IFD referenced by IFD0 tag `0x8825`.
+    GpsIfd,
+    /// Interoperability sub-IFD referenced by ExifIFD tag `0xA005`.
+    InteropIfd,
+}
+
+/// Return the canonical name of an `IfdId`.
+pub fn IfdId.name(id: IfdId) -> str {
+    match id {
+        .Ifd0 => "IFD0",
+        .Ifd1 => "IFD1",
+        .ExifIfd => "ExifIFD",
+        .GpsIfd => "GPSIFD",
+        .InteropIfd => "InteropIFD",
+    }
+}
+
+/// All 12 standard TIFF 6.0 / EXIF 2.32 field types (`1..=12`).
+@derive(Copy, Eq, Show)
+pub enum FieldType {
+    /// Type 1: 8-bit unsigned integer (`u8`, 1 byte).
+    Byte,
+    /// Type 2: 8-bit NUL-terminated ASCII string byte (1 byte per char).
+    Ascii,
+    /// Type 3: 16-bit unsigned integer (`u16`, 2 bytes).
+    Short,
+    /// Type 4: 32-bit unsigned integer (`u32`, 4 bytes).
+    Long,
+    /// Type 5: Unsigned rational `u32 / u32` (8 bytes).
+    Rational,
+    /// Type 6: 8-bit signed two's-complement integer (`i8`, 1 byte).
+    SByte,
+    /// Type 7: 8-bit untyped/opaque byte (`u8`, 1 byte).
+    Undefined,
+    /// Type 8: 16-bit signed two's-complement integer (`i16`, 2 bytes).
+    SShort,
+    /// Type 9: 32-bit signed two's-complement integer (`i32`, 4 bytes).
+    SLong,
+    /// Type 10: Signed rational `i32 / i32` (8 bytes).
+    SRational,
+    /// Type 11: IEEE-754 single-precision float (`f32`, 4 bytes).
+    Float,
+    /// Type 12: IEEE-754 double-precision float (`f64`, 8 bytes).
+    Double,
+}
+
+/// Decode a numeric TIFF field type code (`1..=12`).
+pub fn FieldType.from_code(code: u16) -> Option<FieldType> {
+    match code {
+        1u16 => .Some(.Byte),
+        2u16 => .Some(.Ascii),
+        3u16 => .Some(.Short),
+        4u16 => .Some(.Long),
+        5u16 => .Some(.Rational),
+        6u16 => .Some(.SByte),
+        7u16 => .Some(.Undefined),
+        8u16 => .Some(.SShort),
+        9u16 => .Some(.SLong),
+        10u16 => .Some(.SRational),
+        11u16 => .Some(.Float),
+        12u16 => .Some(.Double),
+        _ => .None,
+    }
+}
+
+/// Encode a `FieldType` to its numeric TIFF code (`1..=12`).
+pub fn FieldType.to_code(ft: FieldType) -> u16 {
+    match ft {
+        .Byte => 1u16,
+        .Ascii => 2u16,
+        .Short => 3u16,
+        .Long => 4u16,
+        .Rational => 5u16,
+        .SByte => 6u16,
+        .Undefined => 7u16,
+        .SShort => 8u16,
+        .SLong => 9u16,
+        .SRational => 10u16,
+        .Float => 11u16,
+        .Double => 12u16,
+    }
+}
+
+/// Size in bytes of a single component of `ft`.
+pub fn FieldType.unit_size(ft: FieldType) -> u64 {
+    match ft {
+        .Byte => 1u64,
+        .Ascii => 1u64,
+        .Short => 2u64,
+        .Long => 4u64,
+        .Rational => 8u64,
+        .SByte => 1u64,
+        .Undefined => 1u64,
+        .SShort => 2u64,
+        .SLong => 4u64,
+        .SRational => 8u64,
+        .Float => 4u64,
+        .Double => 8u64,
+    }
+}
+
+/// Canonical TIFF 6.0 type name.
+pub fn FieldType.name(ft: FieldType) -> str {
+    match ft {
+        .Byte => "BYTE",
+        .Ascii => "ASCII",
+        .Short => "SHORT",
+        .Long => "LONG",
+        .Rational => "RATIONAL",
+        .SByte => "SBYTE",
+        .Undefined => "UNDEFINED",
+        .SShort => "SSHORT",
+        .SLong => "SLONG",
+        .SRational => "SRATIONAL",
+        .Float => "FLOAT",
+        .Double => "DOUBLE",
+    }
+}
+
+/// Exact unsigned TIFF `RATIONAL` (`num / den`).
+@derive(Copy, Eq, Show)
+pub struct Rational {
+    /// Unsigned 32-bit numerator.
+    pub num: u32,
+    /// Unsigned 32-bit denominator.
+    pub den: u32,
+}
+
+/// Construct a `Rational`.
+@inline
+pub fn Rational.new(num: u32, den: u32) -> Rational {
+    Rational { num, den }
+}
+
+/// Convert `r` to `f64`, safely returning `.None` when `r.den == 0` instead of trapping or producing `Inf`/`NaN`.
+@inline
+pub fn Rational.to_f64(r: Rational) -> Option<f64> {
+    if r.den == 0u32 {
+        return .None
+    }
+    .Some(r.num.to_f64() / r.den.to_f64())
+}
+
+/// Convert `r` to `f64`, returning `0.0` if `r.den == 0`.
+@inline
+pub fn Rational.to_f64_or_zero(r: Rational) -> f64 {
+    r.to_f64() ?? 0.0
+}
+
+/// Format `r` as `"num/den"`.
+pub fn Rational.format(r: Rational) -> str {
+    "${r.num}/${r.den}"
+}
+
+/// Exact signed TIFF `SRATIONAL` (`num / den`).
+@derive(Copy, Eq, Show)
+pub struct SRational {
+    /// Signed 32-bit numerator.
+    pub num: i32,
+    /// Signed 32-bit denominator.
+    pub den: i32,
+}
+
+/// Construct an `SRational`.
+@inline
+pub fn SRational.new(num: i32, den: i32) -> SRational {
+    SRational { num, den }
+}
+
+/// Convert `r` to `f64`, safely returning `.None` when `r.den == 0`.
+@inline
+pub fn SRational.to_f64(r: SRational) -> Option<f64> {
+    if r.den == 0i32 {
+        return .None
+    }
+    .Some(r.num.to_f64() / r.den.to_f64())
+}
+
+/// Convert `r` to `f64`, returning `0.0` if `r.den == 0`.
+@inline
+pub fn SRational.to_f64_or_zero(r: SRational) -> f64 {
+    r.to_f64() ?? 0.0
+}
+
+/// Format `r` as `"num/den"`.
+pub fn SRational.format(r: SRational) -> str {
+    "${r.num}/${r.den}"
+}
+
+/// Decoded typed value of a TIFF 6.0 / EXIF 2.32 IFD entry.
+@derive(Eq, Show)
+pub enum FieldValue {
+    /// Type 1 (`BYTE`).
+    Byte(Vec<u8>),
+    /// Type 2 (`ASCII`): one or more NUL-delimited strings.
+    Ascii(Vec<str>),
+    /// Type 3 (`SHORT`).
+    Short(Vec<u16>),
+    /// Type 4 (`LONG`).
+    Long(Vec<u32>),
+    /// Type 5 (`RATIONAL`).
+    Rational(Vec<Rational>),
+    /// Type 6 (`SBYTE`).
+    SByte(Vec<i8>),
+    /// Type 7 (`UNDEFINED`).
+    Undefined(Vec<u8>),
+    /// Type 8 (`SSHORT`).
+    SShort(Vec<i16>),
+    /// Type 9 (`SLONG`).
+    SLong(Vec<i32>),
+    /// Type 10 (`SRATIONAL`).
+    SRational(Vec<SRational>),
+    /// Type 11 (`FLOAT`).
+    Float(Vec<f32>),
+    /// Type 12 (`DOUBLE`).
+    Double(Vec<f64>),
+}
+
+/// Return the TIFF `FieldType` corresponding to `v`.
+pub fn FieldValue.field_type(v: FieldValue) -> FieldType {
+    match v {
+        .Byte(_) => .Byte,
+        .Ascii(_) => .Ascii,
+        .Short(_) => .Short,
+        .Long(_) => .Long,
+        .Rational(_) => .Rational,
+        .SByte(_) => .SByte,
+        .Undefined(_) => .Undefined,
+        .SShort(_) => .SShort,
+        .SLong(_) => .SLong,
+        .SRational(_) => .SRational,
+        .Float(_) => .Float,
+        .Double(_) => .Double,
+    }
+}
+
+/// Return the first ASCII string if `v` is `.Ascii` and non-empty.
+pub fn FieldValue.as_str(v: FieldValue) -> Option<str> {
+    match v {
+        .Ascii(xs) => {
+            if xs.len() > 0u64 { .Some(xs[0u64].clone()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Extract a scalar `u16` from `.Short` or `.Byte` (or small `.Long`).
+pub fn FieldValue.as_u16(v: FieldValue) -> Option<u16> {
+    match v {
+        .Short(xs) => if xs.len() > 0u64 { .Some(xs[0u64]) } else { .None },
+        .Byte(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_u16()) } else { .None },
+        .Long(xs) => {
+            if xs.len() > 0u64 && xs[0u64] <= 65535u32 {
+                .Some(xs[0u64].to_u16())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Extract a scalar `u32` from `.Long`, `.Short`, or `.Byte`.
+pub fn FieldValue.as_u32(v: FieldValue) -> Option<u32> {
+    match v {
+        .Long(xs) => if xs.len() > 0u64 { .Some(xs[0u64]) } else { .None },
+        .Short(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_u32()) } else { .None },
+        .Byte(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_u32()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Extract a scalar `u64` from `.Long`, `.Short`, or `.Byte`.
+pub fn FieldValue.as_u64(v: FieldValue) -> Option<u64> {
+    if v.as_u32() is .Some(x) { .Some(x.to_u64()) } else { .None }
+}
+
+/// Extract the first unsigned `Rational` if `v` is `.Rational` and non-empty.
+pub fn FieldValue.as_rational(v: FieldValue) -> Option<Rational> {
+    match v {
+        .Rational(xs) => if xs.len() > 0u64 { .Some(xs[0u64]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Extract the first signed `SRational` if `v` is `.SRational` and non-empty.
+pub fn FieldValue.as_srational(v: FieldValue) -> Option<SRational> {
+    match v {
+        .SRational(xs) => if xs.len() > 0u64 { .Some(xs[0u64]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Convert the first numeric component of `v` to `f64` (returns `.None` on zero denominator or non-numeric types).
+pub fn FieldValue.as_f64(v: FieldValue) -> Option<f64> {
+    match v {
+        .Rational(xs) => if xs.len() > 0u64 { xs[0u64].to_f64() } else { .None },
+        .SRational(xs) => if xs.len() > 0u64 { xs[0u64].to_f64() } else { .None },
+        .Float(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_f64()) } else { .None },
+        .Double(xs) => if xs.len() > 0u64 { .Some(xs[0u64]) } else { .None },
+        .Byte(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_f64()) } else { .None },
+        .Short(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_f64()) } else { .None },
+        .Long(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_f64()) } else { .None },
+        .SByte(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_f64()) } else { .None },
+        .SShort(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_f64()) } else { .None },
+        .SLong(xs) => if xs.len() > 0u64 { .Some(xs[0u64].to_f64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// A single parsed IFD entry with its directory ID, numeric tag, TIFF field type, and value.
+@derive(Eq, Show)
+pub struct IfdEntry {
+    /// Directory where this tag resides (`Ifd0`, `Ifd1`, `ExifIfd`, `GpsIfd`, `InteropIfd`).
+    pub ifd: IfdId,
+    /// 16-bit TIFF/EXIF tag identifier.
+    pub tag: u16,
+    /// TIFF field type (`1..=12`).
+    pub field_type: FieldType,
+    /// Decoded typed value.
+    pub value: FieldValue,
+}
+
+/// Construct an `IfdEntry`, deriving `field_type` directly from `value`.
+pub fn IfdEntry.new(ifd: IfdId, tag: u16, move value: FieldValue) -> IfdEntry {
+    let ft: FieldType = value.field_type()
+    IfdEntry { ifd, tag, field_type: ft, value }
+}
+
+/// Anti-DoS resource ceilings enforced during TIFF/EXIF IFD traversal.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    /// Maximum number of IFD tables traversed (default `16`).
+    pub max_ifds: u64 = DEFAULT_MAX_IFDS,
+    /// Maximum cumulative IFD entries decoded across all IFDs (default `1024`).
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES,
+    /// Maximum byte length of a single entry's value payload (default `1_048_576`).
+    pub max_value_bytes: u64 = DEFAULT_MAX_VALUE_BYTES,
+}
+
+/// Default anti-DoS `ParseLimits` (`max_ifds = 16`, `max_entries = 1024`, `max_value_bytes = 1 MiB`).
+@inline
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {}
+}
+
+/// Decoded TIFF/EXIF metadata block containing its byte order and all traversed IFD entries.
+@derive(Eq, Show)
+pub struct TiffExif {
+    /// Byte order of the TIFF header (`LittleEndian` / `BigEndian`).
+    pub byte_order: ByteOrder,
+    /// All decoded entries across `Ifd0`, `ExifIfd`, `GpsIfd`, `InteropIfd`, and `Ifd1`.
+    pub entries: Vec<IfdEntry>,
+}
+
+/// Construct an empty `TiffExif` container for building/encoding metadata.
+pub fn TiffExif.new(byte_order: ByteOrder) -> TiffExif {
+    TiffExif { byte_order, entries: Vec.new<IfdEntry>() }
+}
+
+/// Append an entry to `exif`.
+pub fn TiffExif.push(mut exif: TiffExif, ifd: IfdId, tag: u16, move value: FieldValue) {
+    exif.entries.push(IfdEntry.new(ifd, tag, move value))
+}
+
+/// Borrow the first entry matching `(ifd, tag)`.
+pub fn TiffExif.find_view(exif: TiffExif, ifd: IfdId, tag: u16) -> Option<view IfdEntry> {
+    for i in 0u64..exif.entries.len() {
+        if exif.entries.get_view(i) is .Some(e) {
+            if e.ifd == ifd && e.tag == tag {
+                return .Some(e)
+            }
+        }
+    }
+    .None
+}
+
+/// Clone the first entry matching `(ifd, tag)`.
+pub fn TiffExif.find(exif: TiffExif, ifd: IfdId, tag: u16) -> Option<IfdEntry> {
+    if exif.find_view(ifd, tag) is .Some(e) {
+        return .Some(e.to_owned())
+    }
+    .None
+}
+
+/// Look up the first ASCII string value for `(ifd, tag)`.
+pub fn TiffExif.get_str(exif: TiffExif, ifd: IfdId, tag: u16) -> Option<str> {
+    if exif.find_view(ifd, tag) is .Some(e) {
+        return e.value.as_str()
+    }
+    .None
+}
+
+/// Look up a `u16` scalar for `(ifd, tag)`.
+pub fn TiffExif.get_u16(exif: TiffExif, ifd: IfdId, tag: u16) -> Option<u16> {
+    if exif.find_view(ifd, tag) is .Some(e) {
+        return e.value.as_u16()
+    }
+    .None
+}
+
+/// Look up a `u32` scalar for `(ifd, tag)`.
+pub fn TiffExif.get_u32(exif: TiffExif, ifd: IfdId, tag: u16) -> Option<u32> {
+    if exif.find_view(ifd, tag) is .Some(e) {
+        return e.value.as_u32()
+    }
+    .None
+}
+
+/// Look up the first unsigned `Rational` for `(ifd, tag)`.
+pub fn TiffExif.get_rational(exif: TiffExif, ifd: IfdId, tag: u16) -> Option<Rational> {
+    if exif.find_view(ifd, tag) is .Some(e) {
+        return e.value.as_rational()
+    }
+    .None
+}
+
+/// Look up the first signed `SRational` for `(ifd, tag)`.
+pub fn TiffExif.get_srational(exif: TiffExif, ifd: IfdId, tag: u16) -> Option<SRational> {
+    if exif.find_view(ifd, tag) is .Some(e) {
+        return e.value.as_srational()
+    }
+    .None
+}
+
+/// Look up the first numeric component as `f64` for `(ifd, tag)`.
+pub fn TiffExif.get_f64(exif: TiffExif, ifd: IfdId, tag: u16) -> Option<f64> {
+    if exif.find_view(ifd, tag) is .Some(e) {
+        return e.value.as_f64()
+    }
+    .None
+}
+
+/// Return all entries belonging to directory `ifd`.
+pub fn TiffExif.entries_in(exif: TiffExif, ifd: IfdId) -> Vec<IfdEntry> {
+    let out: Vec<IfdEntry> = Vec.new<IfdEntry>()
+    for i in 0u64..exif.entries.len() {
+        if exif.entries.get_view(i) is .Some(e) {
+            if e.ifd == ifd {
+                out.push(e.to_owned())
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Endian-aware primitive readers & writers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn read_u16_bo(bytes: [u8], at: u64, order: ByteOrder) -> u16 {
+    match order {
+        .LittleEndian => std.bytes.load_u16_le(bytes, at),
+        .BigEndian => std.bytes.load_u16_be(bytes, at),
+    }
+}
+
+@inline
+priv fn read_u32_bo(bytes: [u8], at: u64, order: ByteOrder) -> u32 {
+    match order {
+        .LittleEndian => std.bytes.load_u32_le(bytes, at),
+        .BigEndian => std.bytes.load_u32_be(bytes, at),
+    }
+}
+
+@inline
+priv fn read_u64_bo(bytes: [u8], at: u64, order: ByteOrder) -> u64 {
+    match order {
+        .LittleEndian => std.bytes.load_u64_le(bytes, at),
+        .BigEndian => std.bytes.load_u64_be(bytes, at),
+    }
+}
+
+@inline
+priv fn read_i16_bo(bytes: [u8], at: u64, order: ByteOrder) -> i16 {
+    match order {
+        .LittleEndian => std.bytes.load_i16_le(bytes, at),
+        .BigEndian => std.bytes.load_i16_be(bytes, at),
+    }
+}
+
+@inline
+priv fn read_i32_bo(bytes: [u8], at: u64, order: ByteOrder) -> i32 {
+    match order {
+        .LittleEndian => std.bytes.load_i32_le(bytes, at),
+        .BigEndian => std.bytes.load_i32_be(bytes, at),
+    }
+}
+
+@inline
+priv fn push_u16_bo(mut out: std.bytes.Bytes, v: u16, order: ByteOrder) {
+    match order {
+        .LittleEndian => out.push_u16_le(v),
+        .BigEndian => out.push_u16_be(v),
+    }
+}
+
+@inline
+priv fn push_u32_bo(mut out: std.bytes.Bytes, v: u32, order: ByteOrder) {
+    match order {
+        .LittleEndian => out.push_u32_le(v),
+        .BigEndian => out.push_u32_be(v),
+    }
+}
+
+@inline
+priv fn push_u64_bo(mut out: std.bytes.Bytes, v: u64, order: ByteOrder) {
+    match order {
+        .LittleEndian => out.push_u64_le(v),
+        .BigEndian => out.push_u64_be(v),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TIFF 6.0 / EXIF 2.32 Parser
+// ---------------------------------------------------------------------------
+
+priv fn decode_ascii_strings(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return out
+    }
+    // Strip trailing NUL terminator(s) common in camera EXIF padding.
+    let trimmed_end: u64 = loop (i: u64 = n) {
+        if i == 0u64 { break 0u64 }
+        if raw[i - 1u64] != 0u8 { break i }
+        continue(i - 1u64)
+    }
+    if trimmed_end == 0u64 {
+        // One or more NUL bytes represents a single empty ASCII string.
+        out.push("")
+        return out
+    }
+    let start: u64 = 0u64
+    for i in 0u64..trimmed_end {
+        if raw[i] == 0u8 {
+            out.push(std.text.from_utf8_lossy(raw[start..i]))
+            start = i + 1u64
+        }
+    }
+    out.push(std.text.from_utf8_lossy(raw[start..trimmed_end]))
+    out
+}
+
+priv fn decode_field_value(ft: FieldType, count: u64, raw: [u8], order: ByteOrder) -> FieldValue {
+    match ft {
+        .Byte => {
+            let v: Vec<u8> = Vec.with_capacity<u8>(count)
+            for i in 0u64..count { v.push(raw[i]) }
+            .Byte(v)
+        },
+        .Ascii => .Ascii(decode_ascii_strings(raw)),
+        .Short => {
+            let v: Vec<u16> = Vec.with_capacity<u16>(count)
+            for i in 0u64..count { v.push(read_u16_bo(raw, i * 2u64, order)) }
+            .Short(v)
+        },
+        .Long => {
+            let v: Vec<u32> = Vec.with_capacity<u32>(count)
+            for i in 0u64..count { v.push(read_u32_bo(raw, i * 4u64, order)) }
+            .Long(v)
+        },
+        .Rational => {
+            let v: Vec<Rational> = Vec.with_capacity<Rational>(count)
+            for i in 0u64..count {
+                let off: u64 = i * 8u64
+                let num: u32 = read_u32_bo(raw, off, order)
+                let den: u32 = read_u32_bo(raw, off + 4u64, order)
+                v.push(Rational { num, den })
+            }
+            .Rational(v)
+        },
+        .SByte => {
+            let v: Vec<i8> = Vec.with_capacity<i8>(count)
+            for i in 0u64..count { v.push(raw[i].to_i8()) }
+            .SByte(v)
+        },
+        .Undefined => {
+            let v: Vec<u8> = Vec.with_capacity<u8>(count)
+            for i in 0u64..count { v.push(raw[i]) }
+            .Undefined(v)
+        },
+        .SShort => {
+            let v: Vec<i16> = Vec.with_capacity<i16>(count)
+            for i in 0u64..count { v.push(read_i16_bo(raw, i * 2u64, order)) }
+            .SShort(v)
+        },
+        .SLong => {
+            let v: Vec<i32> = Vec.with_capacity<i32>(count)
+            for i in 0u64..count { v.push(read_i32_bo(raw, i * 4u64, order)) }
+            .SLong(v)
+        },
+        .SRational => {
+            let v: Vec<SRational> = Vec.with_capacity<SRational>(count)
+            for i in 0u64..count {
+                let off: u64 = i * 8u64
+                let num: i32 = read_i32_bo(raw, off, order)
+                let den: i32 = read_i32_bo(raw, off + 4u64, order)
+                v.push(SRational { num, den })
+            }
+            .SRational(v)
+        },
+        .Float => {
+            let v: Vec<f32> = Vec.with_capacity<f32>(count)
+            for i in 0u64..count {
+                let bits: u32 = read_u32_bo(raw, i * 4u64, order)
+                v.push(std.f32.from_bits(bits))
+            }
+            .Float(v)
+        },
+        .Double => {
+            let v: Vec<f64> = Vec.with_capacity<f64>(count)
+            for i in 0u64..count {
+                let bits: u64 = read_u64_bo(raw, i * 8u64, order)
+                v.push(std.f64.from_bits(bits))
+            }
+            .Double(v)
+        },
+    }
+}
+
+priv fn contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+/// Pending IFD worklist item for iterative, stack-safe, cycle-checked IFD traversal.
+@derive(Copy)
+priv struct PendingIfd {
+    priv id: IfdId,
+    priv offset: u64,
+}
+
+/// Parse a raw TIFF 6.0 / EXIF 2.32 byte block with default anti-DoS `ParseLimits`.
+pub fn parse_tiff(bytes: [u8]) -> TiffExif fails { ExifError } {
+    parse_tiff_with_limits(bytes, ParseLimits.default())?
+}
+
+/// Parse a raw TIFF 6.0 / EXIF 2.32 byte block enforcing custom `ParseLimits`.
+/// Handles both Little-Endian (`II`) and Big-Endian (`MM`), inline (`<= 4B`) and indirect (`> 4B`)
+/// field values, sub-IFD pointers (`ExifIFD`, `GPSIFD`, `InteropIFD`, `IFD1`), and cycle/overflow guards.
+pub fn parse_tiff_with_limits(bytes: [u8], limits: ParseLimits) -> TiffExif fails { ExifError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    if n < 8u64 {
+        fail .TruncatedInput { needed: 8u64, available: n }
+    }
+
+    let order: ByteOrder = if bytes[0u64] == 0x49u8 && bytes[1u64] == 0x49u8 {
+        .LittleEndian
+    } else if bytes[0u64] == 0x4Du8 && bytes[1u64] == 0x4Du8 {
+        .BigEndian
+    } else {
+        fail .InvalidByteOrder { at: 0u64 }
+    }
+
+    let magic: u16 = read_u16_bo(bytes, 2u64, order)
+    if magic != 42u16 {
+        fail .InvalidTiffMagic { found: magic }
+    }
+
+    let ifd0_offset: u64 = read_u32_bo(bytes, 4u64, order).to_u64()
+    if ifd0_offset == 0u64 {
+        return TiffExif { byte_order: order, entries: Vec.new<IfdEntry>() }
+    }
+
+    let visited: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    let queue: Vec<PendingIfd> = Vec.with_capacity<PendingIfd>(8u64)
+    let entries: Vec<IfdEntry> = Vec.with_capacity<IfdEntry>(32u64)
+    queue.push(PendingIfd { id: .Ifd0, offset: ifd0_offset })
+
+    let q_idx: u64 = 0u64
+    let total_entries: u64 = 0u64
+
+    while q_idx < queue.len() {
+        let cur: PendingIfd = queue[q_idx]
+        q_idx += 1u64
+
+        if contains_u64(visited, cur.offset) {
+            fail .IfdCycleDetected { offset: cur.offset }
+        }
+        if visited.len() >= limits.max_ifds {
+            fail .IfdLimitExceeded { limit: limits.max_ifds }
+        }
+        if cur.offset < 8u64 || cur.offset > n || n - cur.offset < 2u64 {
+            fail .InvalidIfdOffset { offset: cur.offset }
+        }
+        visited.push(cur.offset)
+
+        let entry_count: u64 = read_u16_bo(bytes, cur.offset, order).to_u64()
+        if entry_count > limits.max_entries || total_entries > limits.max_entries - entry_count {
+            fail .EntryLimitExceeded { limit: limits.max_entries }
+        }
+        total_entries += entry_count
+
+        // Each IFD table consists of: 2B count + (entry_count * 12B) + 4B next_ifd_offset.
+        let table_bytes: u64 = entry_count * 12u64
+        let needed_from_ifd: u64 = 2u64 + table_bytes + 4u64
+        if n - cur.offset < needed_from_ifd {
+            fail .TruncatedInput { needed: cur.offset + needed_from_ifd, available: n }
+        }
+
+        let exif_ptr: u64 = 0u64
+        let gps_ptr: u64 = 0u64
+        let interop_ptr: u64 = 0u64
+
+        for i in 0u64..entry_count {
+            let e_pos: u64 = cur.offset + 2u64 + i * 12u64
+            let tag: u16 = read_u16_bo(bytes, e_pos, order)
+            let type_code: u16 = read_u16_bo(bytes, e_pos + 2u64, order)
+            let count: u64 = read_u32_bo(bytes, e_pos + 4u64, order).to_u64()
+
+            let .Some(ft) = FieldType.from_code(type_code) else {
+                fail .UnknownFieldType { tag, type_code }
+            }
+
+            let unit: u64 = ft.unit_size()
+            let byte_size: u64 = count * unit
+            // Reject 32-bit overflow (e.g. count = 0xFFFFFFFF) or values above the configured cap.
+            if byte_size > std.u32.MAX.to_u64() || byte_size > limits.max_value_bytes {
+                fail .SizeOverflow { tag }
+            }
+
+            let val_slice: [u8] = if byte_size == 0u64 {
+                bytes[0u64..0u64]
+            } else if byte_size <= 4u64 {
+                // TIFF 6.0 §2: values <= 4 bytes are stored inline, left-justified inside bytes [8..12).
+                let inline_start: u64 = e_pos + 8u64
+                bytes[inline_start..(inline_start + byte_size)]
+            } else {
+                // Values > 4 bytes are indirect at the 32-bit offset stored in bytes [8..12).
+                let val_off: u64 = read_u32_bo(bytes, e_pos + 8u64, order).to_u64()
+                if val_off > n || byte_size > n - val_off {
+                    fail .ValueOutOfBounds { tag, offset: val_off, size: byte_size }
+                }
+                bytes[val_off..(val_off + byte_size)]
+            }
+
+            let value: FieldValue = decode_field_value(ft, count, val_slice, order)
+
+            // Capture sub-IFD pointers for subsequent traversal.
+            if cur.id == .Ifd0 && tag == TAG_EXIF_IFD_POINTER {
+                if value.as_u64() is .Some(p) {
+                    if p != 0u64 { exif_ptr = p }
+                }
+            } else if cur.id == .Ifd0 && tag == TAG_GPS_IFD_POINTER {
+                if value.as_u64() is .Some(p) {
+                    if p != 0u64 { gps_ptr = p }
+                }
+            } else if cur.id == .ExifIfd && tag == TAG_INTEROP_IFD_POINTER {
+                if value.as_u64() is .Some(p) {
+                    if p != 0u64 { interop_ptr = p }
+                }
+            }
+
+            entries.push(IfdEntry { ifd: cur.id, tag, field_type: ft, value })
+        }
+
+        // Enqueue discovered sub-IFDs in deterministic order.
+        if exif_ptr != 0u64 {
+            queue.push(PendingIfd { id: .ExifIfd, offset: exif_ptr })
+        }
+        if gps_ptr != 0u64 {
+            queue.push(PendingIfd { id: .GpsIfd, offset: gps_ptr })
+        }
+        if interop_ptr != 0u64 {
+            queue.push(PendingIfd { id: .InteropIfd, offset: interop_ptr })
+        }
+
+        // Follow next-IFD pointer (IFD0 -> IFD1 thumbnail, and check cycles on every IFD).
+        let next_ifd_off: u64 = read_u32_bo(bytes, cur.offset + 2u64 + table_bytes, order).to_u64()
+        if next_ifd_off != 0u64 {
+            if contains_u64(visited, next_ifd_off) {
+                fail .IfdCycleDetected { offset: next_ifd_off }
+            }
+            if cur.id == .Ifd0 || cur.id == .Ifd1 {
+                queue.push(PendingIfd { id: .Ifd1, offset: next_ifd_off })
+            }
+        }
+    }
+
+    TiffExif { byte_order: order, entries }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal TIFF 6.0 / EXIF 2.32 Binary Writer (LE `II` and BE `MM`)
+// ---------------------------------------------------------------------------
+
+priv struct EncodedEntry {
+    priv tag: u16,
+    priv field_type: FieldType,
+    priv count: u32,
+    priv raw: Vec<u8>,
+}
+
+priv fn serialize_field_value(tag: u16, val: FieldValue, order: ByteOrder) -> (FieldType, u32, Vec<u8>) fails { ExifError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    match val {
+        .Byte(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { b.push_byte(xs[i]) }
+            (.Byte, xs.len().to_u32(), b.into_vec())
+        },
+        .Ascii(strs) => {
+            for i in 0u64..strs.len() {
+                b.push_str(strs[i])
+                b.push_byte(0u8)
+            }
+            if b.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            (.Ascii, b.len().to_u32(), b.into_vec())
+        },
+        .Short(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { push_u16_bo(mut b, xs[i], order) }
+            (.Short, xs.len().to_u32(), b.into_vec())
+        },
+        .Long(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { push_u32_bo(mut b, xs[i], order) }
+            (.Long, xs.len().to_u32(), b.into_vec())
+        },
+        .Rational(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() {
+                push_u32_bo(mut b, xs[i].num, order)
+                push_u32_bo(mut b, xs[i].den, order)
+            }
+            (.Rational, xs.len().to_u32(), b.into_vec())
+        },
+        .SByte(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { b.push_byte(xs[i].to_u8()) }
+            (.SByte, xs.len().to_u32(), b.into_vec())
+        },
+        .Undefined(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { b.push_byte(xs[i]) }
+            (.Undefined, xs.len().to_u32(), b.into_vec())
+        },
+        .SShort(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { push_u16_bo(mut b, xs[i].to_u16(), order) }
+            (.SShort, xs.len().to_u32(), b.into_vec())
+        },
+        .SLong(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { push_u32_bo(mut b, xs[i].to_u32(), order) }
+            (.SLong, xs.len().to_u32(), b.into_vec())
+        },
+        .SRational(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() {
+                push_u32_bo(mut b, xs[i].num.to_u32(), order)
+                push_u32_bo(mut b, xs[i].den.to_u32(), order)
+            }
+            (.SRational, xs.len().to_u32(), b.into_vec())
+        },
+        .Float(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { push_u32_bo(mut b, xs[i].to_bits(), order) }
+            (.Float, xs.len().to_u32(), b.into_vec())
+        },
+        .Double(xs) => {
+            if xs.len() > std.u32.MAX.to_u64() { fail .InvalidWriteValue { tag } }
+            for i in 0u64..xs.len() { push_u64_bo(mut b, xs[i].to_bits(), order) }
+            (.Double, xs.len().to_u32(), b.into_vec())
+        },
+    }
+}
+
+priv fn align_even(n: u64) -> u64 {
+    n + (n & 1u64)
+}
+
+/// Compute total encoded byte length of one IFD block (table + aligned indirect data).
+priv fn ifd_block_size(list: Vec<EncodedEntry>) -> u64 {
+    let table: u64 = 2u64 + list.len() * 12u64 + 4u64
+    let data: u64 = 0u64
+    for i in 0u64..list.len() {
+        if list.get_view(i) is .Some(e) {
+            if e.raw.len() > 4u64 {
+                data = align_even(data + e.raw.len())
+            }
+        }
+    }
+    align_even(table + data)
+}
+
+/// Emit one IFD table plus its indirect value payloads starting at `base_offset`,
+/// linking `next_ifd_offset` in the trailing 4 bytes.
+priv fn write_ifd_block(
+    mut out: std.bytes.Bytes,
+    list: Vec<EncodedEntry>,
+    base_offset: u64,
+    next_ifd_offset: u32,
+    order: ByteOrder,
+) fails { ExifError } {
+    if list.len() > 65535u64 {
+        fail .InvalidWriteValue { tag: 0u16 }
+    }
+    let table_len: u64 = 2u64 + list.len() * 12u64 + 4u64
+    let data_cursor: u64 = base_offset + table_len
+
+    push_u16_bo(mut out, list.len().to_u16(), order)
+
+    // Pass 1: emit 12-byte directory entries.
+    for i in 0u64..list.len() {
+        if list.get_view(i) is .Some(e) {
+            push_u16_bo(mut out, e.tag, order)
+            push_u16_bo(mut out, e.field_type.to_code(), order)
+            push_u32_bo(mut out, e.count, order)
+            if e.raw.len() <= 4u64 {
+                // Inline left-justified value padded to 4 bytes with zeroes.
+                for k in 0u64..e.raw.len() {
+                    out.push_byte(e.raw[k])
+                }
+                for _ in e.raw.len()..4u64 {
+                    out.push_byte(0u8)
+                }
+            } else {
+                if data_cursor > std.u32.MAX.to_u64() {
+                    fail .InvalidWriteValue { tag: e.tag }
+                }
+                push_u32_bo(mut out, data_cursor.to_u32(), order)
+                data_cursor = align_even(data_cursor + e.raw.len())
+            }
+        }
+    }
+
+    push_u32_bo(mut out, next_ifd_offset, order)
+
+    // Pass 2: emit indirect value payloads with even-byte padding.
+    for i in 0u64..list.len() {
+        if list.get_view(i) is .Some(e) {
+            if e.raw.len() > 4u64 {
+                out.push_bytes(e.raw.view_of())
+                if (e.raw.len() & 1u64) == 1u64 {
+                    out.push_byte(0u8)
+                }
+            }
+        }
+    }
+
+    // Ensure whole block ends on an even byte boundary.
+    if (out.len() & 1u64) == 1u64 {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn make_pointer_entry(tag: u16, offset: u32, order: ByteOrder) -> EncodedEntry {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    push_u32_bo(mut b, offset, order)
+    EncodedEntry { tag, field_type: .Long, count: 1u32, raw: b.into_vec() }
+}
+
+/// Encode a `TiffExif` structure into a compliant TIFF 6.0 / EXIF 2.32 byte block using `byte_order`
+/// (`LittleEndian` `"II"` or `BigEndian` `"MM"`). Automatically recalculates sub-IFD pointers
+/// (`ExifIFD`, `GPSIFD`, `InteropIFD`, `IFD1`) and sorts entries by ascending tag number per TIFF 6.0.
+pub fn encode_tiff_exif(exif: TiffExif, byte_order: ByteOrder) -> Vec<u8> fails { ExifError } {
+    let ifd0: Vec<EncodedEntry> = Vec.new<EncodedEntry>()
+    let ifd1: Vec<EncodedEntry> = Vec.new<EncodedEntry>()
+    let exif_ifd: Vec<EncodedEntry> = Vec.new<EncodedEntry>()
+    let gps_ifd: Vec<EncodedEntry> = Vec.new<EncodedEntry>()
+    let interop_ifd: Vec<EncodedEntry> = Vec.new<EncodedEntry>()
+
+    for i in 0u64..exif.entries.len() {
+        if exif.entries.get_view(i) is .Some(e) {
+            // Skip stale pointer tags — encoder computes exact offsets below.
+            if e.ifd == .Ifd0 && (e.tag == TAG_EXIF_IFD_POINTER || e.tag == TAG_GPS_IFD_POINTER) {
+                continue
+            }
+            if e.ifd == .ExifIfd && e.tag == TAG_INTEROP_IFD_POINTER {
+                continue
+            }
+            let (ft, count, raw): (FieldType, u32, Vec<u8>) = serialize_field_value(e.tag, e.value, byte_order)?
+            let enc: EncodedEntry = EncodedEntry { tag: e.tag, field_type: ft, count, raw }
+            match e.ifd {
+                .Ifd0 => ifd0.push(move enc),
+                .Ifd1 => ifd1.push(move enc),
+                .ExifIfd => exif_ifd.push(move enc),
+                .GpsIfd => gps_ifd.push(move enc),
+                .InteropIfd => interop_ifd.push(move enc),
+            }
+        }
+    }
+
+    let has_interop: bool = interop_ifd.len() > 0u64
+    let has_exif: bool = exif_ifd.len() > 0u64 || has_interop
+    let has_gps: bool = gps_ifd.len() > 0u64
+    let has_ifd1: bool = ifd1.len() > 0u64
+
+    // Reserve placeholder pointer slots so block sizes are exact before patching offsets.
+    if has_interop {
+        exif_ifd.push(make_pointer_entry(TAG_INTEROP_IFD_POINTER, 0u32, byte_order))
+    }
+    if has_exif {
+        ifd0.push(make_pointer_entry(TAG_EXIF_IFD_POINTER, 0u32, byte_order))
+    }
+    if has_gps {
+        ifd0.push(make_pointer_entry(TAG_GPS_IFD_POINTER, 0u32, byte_order))
+    }
+
+    ifd0.sort_by { (a: EncodedEntry, b: EncodedEntry) -> Ordering => a.tag.cmp(b.tag) }
+    exif_ifd.sort_by { (a: EncodedEntry, b: EncodedEntry) -> Ordering => a.tag.cmp(b.tag) }
+    interop_ifd.sort_by { (a: EncodedEntry, b: EncodedEntry) -> Ordering => a.tag.cmp(b.tag) }
+    gps_ifd.sort_by { (a: EncodedEntry, b: EncodedEntry) -> Ordering => a.tag.cmp(b.tag) }
+    ifd1.sort_by { (a: EncodedEntry, b: EncodedEntry) -> Ordering => a.tag.cmp(b.tag) }
+
+    // If completely empty (no entries in any IFD), emit an 8-byte header pointing to IFD0 = 0.
+    if ifd0.len() == 0u64 && !has_ifd1 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        match byte_order {
+            .LittleEndian => { out.push_byte(0x49u8); out.push_byte(0x49u8) },
+            .BigEndian => { out.push_byte(0x4Du8); out.push_byte(0x4Du8) },
+        }
+        push_u16_bo(mut out, 42u16, byte_order)
+        push_u32_bo(mut out, 0u32, byte_order)
+        return out.into_vec()
+    }
+
+    // Compute exact deterministic layout:
+    // [8B TIFF header] [IFD0] [ExifIFD?] [InteropIFD?] [GPSIFD?] [IFD1?]
+    let ifd0_off: u64 = 8u64
+    let cursor: u64 = ifd0_off + ifd_block_size(ifd0)
+
+    let exif_off: u64 = if has_exif {
+        let o: u64 = cursor
+        cursor += ifd_block_size(exif_ifd)
+        o
+    } else {
+        0u64
+    }
+
+    let interop_off: u64 = if has_interop {
+        let o: u64 = cursor
+        cursor += ifd_block_size(interop_ifd)
+        o
+    } else {
+        0u64
+    }
+
+    let gps_off: u64 = if has_gps {
+        let o: u64 = cursor
+        cursor += ifd_block_size(gps_ifd)
+        o
+    } else {
+        0u64
+    }
+
+    let ifd1_off: u64 = if has_ifd1 {
+        let o: u64 = cursor
+        cursor += ifd_block_size(ifd1)
+        o
+    } else {
+        0u64
+    }
+
+    if cursor > std.u32.MAX.to_u64() {
+        fail .InvalidWriteValue { tag: 0u16 }
+    }
+
+    // Patch sub-IFD pointer entries with their real computed offsets.
+    if has_exif {
+        for i in 0u64..ifd0.len() {
+            if ifd0[i].tag == TAG_EXIF_IFD_POINTER {
+                ifd0[i] = make_pointer_entry(TAG_EXIF_IFD_POINTER, exif_off.to_u32(), byte_order)
+                break
+            }
+        }
+    }
+    if has_gps {
+        for i in 0u64..ifd0.len() {
+            if ifd0[i].tag == TAG_GPS_IFD_POINTER {
+                ifd0[i] = make_pointer_entry(TAG_GPS_IFD_POINTER, gps_off.to_u32(), byte_order)
+                break
+            }
+        }
+    }
+    if has_interop {
+        for i in 0u64..exif_ifd.len() {
+            if exif_ifd[i].tag == TAG_INTEROP_IFD_POINTER {
+                exif_ifd[i] = make_pointer_entry(TAG_INTEROP_IFD_POINTER, interop_off.to_u32(), byte_order)
+                break
+            }
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cursor)
+    match byte_order {
+        .LittleEndian => { out.push_byte(0x49u8); out.push_byte(0x49u8) },
+        .BigEndian => { out.push_byte(0x4Du8); out.push_byte(0x4Du8) },
+    }
+    push_u16_bo(mut out, 42u16, byte_order)
+    push_u32_bo(mut out, ifd0_off.to_u32(), byte_order)
+
+    write_ifd_block(mut out, ifd0, ifd0_off, ifd1_off.to_u32(), byte_order)?
+    if has_exif {
+        write_ifd_block(mut out, exif_ifd, exif_off, 0u32, byte_order)?
+    }
+    if has_interop {
+        write_ifd_block(mut out, interop_ifd, interop_off, 0u32, byte_order)?
+    }
+    if has_gps {
+        write_ifd_block(mut out, gps_ifd, gps_off, 0u32, byte_order)?
+    }
+    if has_ifd1 {
+        write_ifd_block(mut out, ifd1, ifd1_off, 0u32, byte_order)?
+    }
+
+    out.into_vec()
+}

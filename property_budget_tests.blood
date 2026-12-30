@@ -1,0 +1,295 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `detect_container`,
+/// `find_exif_payload_span`, `find_iptc_payload_span`, and `find_xmp_payload_span` across
+/// all 4 containers (JPEG, TIFF LE/BE, PNG, WebP), plus `std.Tape` property tests
+/// (EXIF LE/BE + GPS DMS<->Decimal roundtrips within 1e-7°, IPTC IIM roundtrips, and
+/// trap-free arbitrary byte fuzzing across every parser and JPEG sanitizer).
+namespace exif_tiff
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_probe_all_containers(
+    jpeg: [u8],
+    tiff_le: [u8],
+    tiff_be: [u8],
+    png: [u8],
+    webp_plain: [u8],
+    webp_prefixed: [u8],
+    bad_input: [u8],
+) -> bool fails { ExifError } {
+    // 1. Container detection (0 heap allocs across all 4 containers + unknown)
+    let c_j: ImageContainer = detect_container(jpeg)
+    let c_tl: ImageContainer = detect_container(tiff_le)
+    let c_tb: ImageContainer = detect_container(tiff_be)
+    let c_p: ImageContainer = detect_container(png)
+    let c_w1: ImageContainer = detect_container(webp_plain)
+    let c_w2: ImageContainer = detect_container(webp_prefixed)
+    let c_u: ImageContainer = detect_container(bad_input)
+
+    // 2. EXIF span extraction (0 heap allocs across JPEG, TIFF LE/BE, PNG, WebP plain & prefixed)
+    let s_j: Span = find_exif_payload_span(jpeg)?
+    let s_tl: Span = find_exif_payload_span(tiff_le)?
+    let s_tb: Span = find_exif_payload_span(tiff_be)?
+    let s_p: Span = find_exif_payload_span(png)?
+    let s_w1: Span = find_exif_payload_span(webp_plain)?
+    let s_w2: Span = find_exif_payload_span(webp_prefixed)?
+
+    // 3. IPTC & XMP span extraction (0 heap allocs)
+    let s_iptc: Span = find_iptc_payload_span(jpeg)?
+    let s_xmp_j: Span = find_xmp_payload_span(jpeg)?
+    let s_xmp_w: Span = find_xmp_payload_span(webp_plain)?
+
+    // 4. Error paths also allocate 0 bytes on the heap
+    let err_u: Result<Span, ExifError> = try find_exif_payload_span(bad_input)
+    let err_empty: Result<Span, ExifError> = try find_exif_payload_span([])
+
+    c_j == .Jpeg
+        && c_tl == .Tiff
+        && c_tb == .Tiff
+        && c_p == .Png
+        && c_w1 == .WebP
+        && c_w2 == .WebP
+        && c_u == .Unknown
+        && s_j.len() == tiff_le.len()
+        && s_tl.start == 0u64 && s_tl.end == tiff_le.len()
+        && s_tb.start == 0u64 && s_tb.end == tiff_be.len()
+        && s_p.len() == tiff_be.len()
+        && s_w1.len() == tiff_le.len()
+        && s_w2.len() == tiff_be.len()
+        && s_iptc.len() > 0u64
+        && s_xmp_j.len() > 0u64
+        && s_xmp_w.len() > 0u64
+        && err_u == .Err(.UnsupportedContainer)
+        && err_empty == .Err(.Empty)
+}
+
+test "budget: detect_container and find_*_payload_span execute with 0 heap allocs across JPEG, TIFF, PNG, and WebP" {
+    let tiff_le: Vec<u8> = build_sample_camera_exif(.LittleEndian)?
+    let tiff_be: Vec<u8> = build_sample_camera_exif(.BigEndian)?
+    let iptc_m: IptcMetadata = IptcMetadata.new()
+    iptc_m.headline = .Some("Zero-Alloc Test")
+    let iptc_raw: Vec<u8> = encode_iptc(iptc_m)
+
+    let jpeg: Vec<u8> = build_synthetic_jpeg(tiff_le.view_of(), iptc_raw.view_of(), true, true)?
+    let png: Vec<u8> = build_synthetic_png(tiff_be.view_of())
+    let webp_plain: Vec<u8> = build_synthetic_webp(tiff_le.view_of(), false)
+    let webp_prefixed: Vec<u8> = build_synthetic_webp(tiff_be.view_of(), true)
+
+    assert zero_alloc_probe_all_containers(
+        jpeg.view_of(),
+        tiff_le.view_of(),
+        tiff_be.view_of(),
+        png.view_of(),
+        webp_plain.view_of(),
+        webp_prefixed.view_of(),
+        "not-an-image-stream",
+    )?
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_ascii(mut t: std.Tape, min_len: u64, max_extra: u64) -> str {
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-./:"
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        b.push_byte(alpha[t.pick(alpha.len())])
+    }
+    b.to_str() ?? "a"
+}
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+// --- Property Tests ---
+
+test "property: encode_tiff_exif -> parse_exif roundtrip in LE & BE with GPS DMS <-> Decimal within 1e-7 deg" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let order: ByteOrder = if t.pick(2u64) == 0u64 { .LittleEndian } else { .BigEndian }
+        let ex: TiffExif = TiffExif.new(order)
+
+        let make: str = draw_ascii(mut t, 1u64, 16u64)
+        let model: str = draw_ascii(mut t, 1u64, 16u64)
+        let software: str = draw_ascii(mut t, 1u64, 12u64)
+        let orient_code: u16 = (1u64 + t.pick(8u64)).to_u16()
+        let iso: u16 = (50u64 + t.pick(12800u64)).to_u16()
+        let width: u32 = (64u64 + t.pick(8000u64)).to_u32()
+        let height: u32 = (64u64 + t.pick(8000u64)).to_u32()
+        let exp_den: u32 = (1u64 + t.pick(8000u64)).to_u32()
+        let fnum_num: u32 = (10u64 + t.pick(220u64)).to_u32()
+        let focal_num: u32 = (140u64 + t.pick(6000u64)).to_u32()
+        let s_bias: i32 = t.pick(21u64).to_i32() - 10i32
+
+        ex.push(.Ifd0, TAG_MAKE, .Ascii([make.clone()]))
+        ex.push(.Ifd0, TAG_MODEL, .Ascii([model.clone()]))
+        ex.push(.Ifd0, TAG_ORIENTATION, .Short([orient_code]))
+        ex.push(.Ifd0, TAG_SOFTWARE, .Ascii([software.clone()]))
+        ex.push(.ExifIfd, TAG_EXPOSURE_TIME, .Rational([Rational.new(1u32, exp_den)]))
+        ex.push(.ExifIfd, TAG_F_NUMBER, .Rational([Rational.new(fnum_num, 10u32)]))
+        ex.push(.ExifIfd, TAG_ISO_SPEED_RATINGS, .Short([iso]))
+        ex.push(.ExifIfd, TAG_FOCAL_LENGTH, .Rational([Rational.new(focal_num, 10u32)]))
+        ex.push(.ExifIfd, TAG_PIXEL_X_DIMENSION, .Long([width]))
+        ex.push(.ExifIfd, TAG_PIXEL_Y_DIMENSION, .Long([height]))
+        ex.push(.ExifIfd, TAG_EXPOSURE_BIAS_VALUE, .SRational([SRational.new(s_bias, 3i32)]))
+
+        // Random WGS84 coordinate across [-90, 90] x [-180, 180] and altitude [-500, +8848] m
+        let lat_micro: i64 = t.pick(180_000_001u64).to_i64() - 90_000_000i64
+        let lon_micro: i64 = t.pick(360_000_001u64).to_i64() - 180_000_000i64
+        let lat: f64 = lat_micro.to_f64() / 1_000_000.0
+        let lon: f64 = lon_micro.to_f64() / 1_000_000.0
+        let alt_m: f64 = (t.pick(934_800u64).to_i64() - 50_000i64).to_f64() / 100.0
+
+        let gps: GpsInfo = GpsInfo {
+            latitude: lat,
+            longitude: lon,
+            altitude_m: .Some(alt_m),
+            timestamp_utc: .Some("12:34:56"),
+            datestamp: .Some("2026:12:30"),
+            speed: .None,
+            speed_ref: .None,
+            img_direction: .None,
+            img_direction_ref: .None,
+        }
+        append_gps_to_exif(gps, mut ex)?
+
+        let tiff_bytes: Vec<u8> = encode_tiff_exif(ex, order)?
+
+        // Wrap randomly in TIFF, JPEG, PNG, or WebP container and parse via parse_exif + parse_metadata!
+        let container_pick: u64 = t.pick(4u64)
+        let wrapped: Vec<u8> = if container_pick == 0u64 {
+            tiff_bytes.clone()
+        } else if container_pick == 1u64 {
+            build_synthetic_jpeg(tiff_bytes.view_of(), [], t.pick(2u64) == 1u64, false)?
+        } else if container_pick == 2u64 {
+            build_synthetic_png(tiff_bytes.view_of())
+        } else {
+            build_synthetic_webp(tiff_bytes.view_of(), t.pick(2u64) == 1u64)
+        }
+
+        let reparsed_exif: TiffExif = parse_exif(wrapped.view_of())?
+        assert reparsed_exif.byte_order == order
+        assert reparsed_exif.get_str(.Ifd0, TAG_MAKE) == .Some(make)
+        assert reparsed_exif.get_str(.Ifd0, TAG_MODEL) == .Some(model)
+        assert reparsed_exif.get_str(.Ifd0, TAG_SOFTWARE) == .Some(software)
+        assert reparsed_exif.get_u16(.Ifd0, TAG_ORIENTATION) == .Some(orient_code)
+        assert reparsed_exif.get_srational(.ExifIfd, TAG_EXPOSURE_BIAS_VALUE) == .Some(SRational.new(s_bias, 3i32))
+
+        let meta: ImageMetadata = parse_metadata(wrapped.view_of())?
+        let .Some(sum) = meta.summary else { assert false; return }
+        assert sum.iso == .Some(iso.to_u32())
+        assert sum.width == .Some(width)
+        assert sum.height == .Some(height)
+        assert sum.exposure_time == .Some(Rational.new(1u32, exp_den))
+
+        let .Some(g_out) = sum.gps else { assert false; return }
+        assert std.f64.abs(g_out.latitude - lat) < 1.0e-7
+        assert std.f64.abs(g_out.longitude - lon) < 1.0e-7
+        let .Some(alt_out) = g_out.altitude_m else { assert false; return }
+        assert std.f64.abs(alt_out - alt_m) < 0.002
+
+        // JSON serialization always produces valid RFC 8259 JSON
+        let j: str = to_json(meta)
+        assert std.json.Value.parse(j)?.is_object()
+    }
+}
+
+test "property: IPTC IIM v4 lossless roundtrip (standard fields + repeatable keywords + APP13 embedding)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let m: IptcMetadata = IptcMetadata.new()
+        if t.pick(2u64) == 1u64 { m.object_name = .Some(draw_ascii(mut t, 1u64, 16u64)) }
+        let kw_cnt: u64 = t.pick(6u64)
+        for _ in 0u64..kw_cnt {
+            m.keywords.push(draw_ascii(mut t, 1u64, 12u64))
+        }
+        if t.pick(2u64) == 1u64 { m.date_created = .Some("20261230") }
+        if t.pick(2u64) == 1u64 { m.byline = .Some(draw_ascii(mut t, 1u64, 18u64)) }
+        if t.pick(2u64) == 1u64 { m.city = .Some(draw_ascii(mut t, 1u64, 14u64)) }
+        if t.pick(2u64) == 1u64 { m.province_state = .Some(draw_ascii(mut t, 1u64, 10u64)) }
+        if t.pick(2u64) == 1u64 { m.country = .Some(draw_ascii(mut t, 1u64, 14u64)) }
+        if t.pick(2u64) == 1u64 { m.headline = .Some(draw_ascii(mut t, 1u64, 24u64)) }
+        if t.pick(2u64) == 1u64 { m.credit = .Some(draw_ascii(mut t, 1u64, 14u64)) }
+        if t.pick(2u64) == 1u64 { m.source = .Some(draw_ascii(mut t, 1u64, 14u64)) }
+        if t.pick(2u64) == 1u64 { m.copyright_notice = .Some(draw_ascii(mut t, 1u64, 20u64)) }
+        if t.pick(2u64) == 1u64 { m.caption_abstract = .Some(draw_ascii(mut t, 1u64, 40u64)) }
+
+        let wire: Vec<u8> = encode_iptc(m)
+        let parsed: IptcMetadata = parse_iptc(wire.view_of())?
+        assert parsed.object_name == m.object_name
+        assert parsed.keywords == m.keywords
+        assert parsed.date_created == m.date_created
+        assert parsed.byline == m.byline
+        assert parsed.city == m.city
+        assert parsed.province_state == m.province_state
+        assert parsed.country == m.country
+        assert parsed.headline == m.headline
+        assert parsed.credit == m.credit
+        assert parsed.source == m.source
+        assert parsed.copyright_notice == m.copyright_notice
+        assert parsed.caption_abstract == m.caption_abstract
+        // Re-encoding yields identical wire bytes!
+        assert encode_iptc(parsed) == wire
+    }
+}
+
+test "fuzz: arbitrary bytes never trap on parse_metadata, parse_tiff, parse_iptc, or strip_jpeg_metadata" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..48u64 {
+        let mode: u64 = t.pick(8u64)
+        let tail: Vec<u8> = draw_raw_bytes(mut t, 96u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tail.len() + 24u64)
+        if mode == 1u64 {
+            // JPEG SOI + APP1 Exif prefix
+            buf.push_bytes([0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8])
+        } else if mode == 2u64 {
+            // TIFF Little-Endian header
+            buf.push_bytes([0x49u8, 0x49u8, 0x2Au8, 0x00u8])
+        } else if mode == 3u64 {
+            // TIFF Big-Endian header
+            buf.push_bytes([0x4Du8, 0x4Du8, 0x00u8, 0x2Au8])
+        } else if mode == 4u64 {
+            // PNG signature
+            buf.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+        } else if mode == 5u64 {
+            // WebP RIFF signature
+            buf.push_bytes([0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x57u8, 0x45u8, 0x42u8, 0x50u8])
+        } else if mode == 6u64 {
+            // IPTC IIM tag marker
+            buf.push_bytes([0x1Cu8, 0x02u8])
+        } else if mode == 7u64 {
+            // JPEG APP13 Photoshop header
+            buf.push_bytes([0xFFu8, 0xD8u8, 0xFFu8, 0xEDu8])
+        }
+        buf.push_bytes(tail.view_of())
+        let s: [u8] = buf.view_of()
+
+        let _ = detect_container(s)
+        let r_sp: Result<Span, ExifError> = try find_exif_payload_span(s)
+        assert r_sp.is_ok() || r_sp.is_err()
+
+        let r_ip_sp: Result<Span, ExifError> = try find_iptc_payload_span(s)
+        assert r_ip_sp.is_ok() || r_ip_sp.is_err()
+
+        let r_meta: Result<ImageMetadata, ExifError> = try parse_metadata(s)
+        if r_meta is .Ok(m) {
+            let j: str = to_json(m)
+            assert std.json.Value.parse(j)?.is_object()
+        }
+
+        let r_tiff: Result<TiffExif, ExifError> = try parse_tiff(s)
+        assert r_tiff.is_ok() || r_tiff.is_err()
+
+        let r_iptc: Result<IptcMetadata, ExifError> = try parse_iptc(s)
+        assert r_iptc.is_ok() || r_iptc.is_err()
+
+        let r_strip: Result<Vec<u8>, ExifError> = try strip_jpeg_metadata(s)
+        assert r_strip.is_ok() || r_strip.is_err()
+    }
+}

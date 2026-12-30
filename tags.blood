@@ -1,0 +1,490 @@
+/// EXIF 2.32 (JEITA CP-3451C), TIFF 6.0, GPS IFD (`0x0000..0x001F`), and Interoperability IFD
+/// typed tag constants, canonical name lookup, and EXIF `UserComment` character-code decoder.
+namespace exif_tiff
+
+// ---------------------------------------------------------------------------
+// IFD0 / IFD1 / Baseline TIFF 6.0 Tags
+// ---------------------------------------------------------------------------
+
+pub const TAG_NEW_SUBFILE_TYPE: u16 = 0x00FEu16
+pub const TAG_IMAGE_WIDTH: u16 = 0x0100u16
+pub const TAG_IMAGE_LENGTH: u16 = 0x0101u16
+pub const TAG_BITS_PER_SAMPLE: u16 = 0x0102u16
+pub const TAG_COMPRESSION: u16 = 0x0103u16
+pub const TAG_PHOTOMETRIC_INTERPRETATION: u16 = 0x0106u16
+pub const TAG_DOCUMENT_NAME: u16 = 0x010Du16
+pub const TAG_IMAGE_DESCRIPTION: u16 = 0x010Eu16
+pub const TAG_MAKE: u16 = 0x010Fu16
+pub const TAG_MODEL: u16 = 0x0110u16
+pub const TAG_STRIP_OFFSETS: u16 = 0x0111u16
+pub const TAG_ORIENTATION: u16 = 0x0112u16
+pub const TAG_SAMPLES_PER_PIXEL: u16 = 0x0115u16
+pub const TAG_ROWS_PER_STRIP: u16 = 0x0116u16
+pub const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117u16
+pub const TAG_X_RESOLUTION: u16 = 0x011Au16
+pub const TAG_Y_RESOLUTION: u16 = 0x011Bu16
+pub const TAG_PLANAR_CONFIGURATION: u16 = 0x011Cu16
+pub const TAG_RESOLUTION_UNIT: u16 = 0x0128u16
+pub const TAG_TRANSFER_FUNCTION: u16 = 0x012Du16
+pub const TAG_SOFTWARE: u16 = 0x0131u16
+pub const TAG_DATE_TIME: u16 = 0x0132u16
+pub const TAG_ARTIST: u16 = 0x013Bu16
+pub const TAG_HOST_COMPUTER: u16 = 0x013Cu16
+pub const TAG_WHITE_POINT: u16 = 0x013Eu16
+pub const TAG_PRIMARY_CHROMATICITIES: u16 = 0x013Fu16
+pub const TAG_JPEG_INTERCHANGE_FORMAT: u16 = 0x0201u16
+pub const TAG_JPEG_INTERCHANGE_FORMAT_LENGTH: u16 = 0x0202u16
+pub const TAG_YCBCR_COEFFICIENTS: u16 = 0x0211u16
+pub const TAG_YCBCR_SUB_SAMPLING: u16 = 0x0212u16
+pub const TAG_YCBCR_POSITIONING: u16 = 0x0213u16
+pub const TAG_REFERENCE_BLACK_WHITE: u16 = 0x0214u16
+pub const TAG_COPYRIGHT: u16 = 0x8298u16
+pub const TAG_EXIF_IFD_POINTER: u16 = 0x8769u16
+pub const TAG_GPS_IFD_POINTER: u16 = 0x8825u16
+
+// ---------------------------------------------------------------------------
+// Exif IFD Tags (JEITA CP-3451C Exif 2.32)
+// ---------------------------------------------------------------------------
+
+pub const TAG_EXPOSURE_TIME: u16 = 0x829Au16
+pub const TAG_F_NUMBER: u16 = 0x829Du16
+pub const TAG_EXPOSURE_PROGRAM: u16 = 0x8822u16
+pub const TAG_SPECTRAL_SENSITIVITY: u16 = 0x8824u16
+pub const TAG_ISO_SPEED_RATINGS: u16 = 0x8827u16
+pub const TAG_OECF: u16 = 0x8828u16
+pub const TAG_SENSITIVITY_TYPE: u16 = 0x8830u16
+pub const TAG_STANDARD_OUTPUT_SENSITIVITY: u16 = 0x8831u16
+pub const TAG_RECOMMENDED_EXPOSURE_INDEX: u16 = 0x8832u16
+pub const TAG_ISO_SPEED: u16 = 0x8833u16
+pub const TAG_ISO_SPEED_LATITUDE_YYY: u16 = 0x8834u16
+pub const TAG_ISO_SPEED_LATITUDE_ZZZ: u16 = 0x8835u16
+pub const TAG_EXIF_VERSION: u16 = 0x9000u16
+pub const TAG_DATE_TIME_ORIGINAL: u16 = 0x9003u16
+pub const TAG_DATE_TIME_DIGITIZED: u16 = 0x9004u16
+pub const TAG_OFFSET_TIME: u16 = 0x9010u16
+pub const TAG_OFFSET_TIME_ORIGINAL: u16 = 0x9011u16
+pub const TAG_OFFSET_TIME_DIGITIZED: u16 = 0x9012u16
+pub const TAG_COMPONENTS_CONFIGURATION: u16 = 0x9101u16
+pub const TAG_COMPRESSED_BITS_PER_PIXEL: u16 = 0x9102u16
+pub const TAG_SHUTTER_SPEED_VALUE: u16 = 0x9201u16
+pub const TAG_APERTURE_VALUE: u16 = 0x9202u16
+pub const TAG_BRIGHTNESS_VALUE: u16 = 0x9203u16
+pub const TAG_EXPOSURE_BIAS_VALUE: u16 = 0x9204u16
+pub const TAG_MAX_APERTURE_VALUE: u16 = 0x9205u16
+pub const TAG_SUBJECT_DISTANCE: u16 = 0x9206u16
+pub const TAG_METERING_MODE: u16 = 0x9207u16
+pub const TAG_LIGHT_SOURCE: u16 = 0x9208u16
+pub const TAG_FLASH: u16 = 0x9209u16
+pub const TAG_FOCAL_LENGTH: u16 = 0x920Au16
+pub const TAG_SUBJECT_AREA: u16 = 0x9214u16
+pub const TAG_MAKER_NOTE: u16 = 0x927Cu16
+pub const TAG_USER_COMMENT: u16 = 0x9286u16
+pub const TAG_SUB_SEC_TIME: u16 = 0x9290u16
+pub const TAG_SUB_SEC_TIME_ORIGINAL: u16 = 0x9291u16
+pub const TAG_SUB_SEC_TIME_DIGITIZED: u16 = 0x9292u16
+pub const TAG_TEMPERATURE: u16 = 0x9400u16
+pub const TAG_HUMIDITY: u16 = 0x9401u16
+pub const TAG_PRESSURE: u16 = 0x9402u16
+pub const TAG_WATER_DEPTH: u16 = 0x9403u16
+pub const TAG_ACCELERATION: u16 = 0x9404u16
+pub const TAG_CAMERA_ELEVATION_ANGLE: u16 = 0x9405u16
+pub const TAG_FLASHPIX_VERSION: u16 = 0xA000u16
+pub const TAG_COLOR_SPACE: u16 = 0xA001u16
+pub const TAG_PIXEL_X_DIMENSION: u16 = 0xA002u16
+pub const TAG_PIXEL_Y_DIMENSION: u16 = 0xA003u16
+pub const TAG_RELATED_SOUND_FILE: u16 = 0xA004u16
+pub const TAG_INTEROP_IFD_POINTER: u16 = 0xA005u16
+pub const TAG_FLASH_ENERGY: u16 = 0xA20Bu16
+pub const TAG_SPATIAL_FREQUENCY_RESPONSE: u16 = 0xA20Cu16
+pub const TAG_FOCAL_PLANE_X_RESOLUTION: u16 = 0xA20Eu16
+pub const TAG_FOCAL_PLANE_Y_RESOLUTION: u16 = 0xA20Fu16
+pub const TAG_FOCAL_PLANE_RESOLUTION_UNIT: u16 = 0xA210u16
+pub const TAG_SUBJECT_LOCATION: u16 = 0xA214u16
+pub const TAG_EXPOSURE_INDEX: u16 = 0xA215u16
+pub const TAG_SENSING_METHOD: u16 = 0xA217u16
+pub const TAG_FILE_SOURCE: u16 = 0xA300u16
+pub const TAG_SCENE_TYPE: u16 = 0xA301u16
+pub const TAG_CFA_PATTERN: u16 = 0xA302u16
+pub const TAG_CUSTOM_RENDERED: u16 = 0xA401u16
+pub const TAG_EXPOSURE_MODE: u16 = 0xA402u16
+pub const TAG_WHITE_BALANCE: u16 = 0xA403u16
+pub const TAG_DIGITAL_ZOOM_RATIO: u16 = 0xA404u16
+pub const TAG_FOCAL_LENGTH_IN_35MM_FILM: u16 = 0xA405u16
+pub const TAG_SCENE_CAPTURE_TYPE: u16 = 0xA406u16
+pub const TAG_GAIN_CONTROL: u16 = 0xA407u16
+pub const TAG_CONTRAST: u16 = 0xA408u16
+pub const TAG_SATURATION: u16 = 0xA409u16
+pub const TAG_SHARPNESS: u16 = 0xA40Au16
+pub const TAG_DEVICE_SETTING_DESCRIPTION: u16 = 0xA40Bu16
+pub const TAG_SUBJECT_DISTANCE_RANGE: u16 = 0xA40Cu16
+pub const TAG_IMAGE_UNIQUE_ID: u16 = 0xA420u16
+pub const TAG_CAMERA_OWNER_NAME: u16 = 0xA430u16
+pub const TAG_BODY_SERIAL_NUMBER: u16 = 0xA431u16
+pub const TAG_LENS_SPECIFICATION: u16 = 0xA432u16
+pub const TAG_LENS_MAKE: u16 = 0xA433u16
+pub const TAG_LENS_MODEL: u16 = 0xA434u16
+pub const TAG_LENS_SERIAL_NUMBER: u16 = 0xA435u16
+pub const TAG_COMPOSITE_IMAGE: u16 = 0xA460u16
+pub const TAG_GAMMA: u16 = 0xA500u16
+
+// ---------------------------------------------------------------------------
+// GPS IFD Tags (EXIF 2.32: 0x0000..=0x001F — all 32 standard GPS tags)
+// ---------------------------------------------------------------------------
+
+pub const TAG_GPS_VERSION_ID: u16 = 0x0000u16
+pub const TAG_GPS_LATITUDE_REF: u16 = 0x0001u16
+pub const TAG_GPS_LATITUDE: u16 = 0x0002u16
+pub const TAG_GPS_LONGITUDE_REF: u16 = 0x0003u16
+pub const TAG_GPS_LONGITUDE: u16 = 0x0004u16
+pub const TAG_GPS_ALTITUDE_REF: u16 = 0x0005u16
+pub const TAG_GPS_ALTITUDE: u16 = 0x0006u16
+pub const TAG_GPS_TIME_STAMP: u16 = 0x0007u16
+pub const TAG_GPS_SATELLITES: u16 = 0x0008u16
+pub const TAG_GPS_STATUS: u16 = 0x0009u16
+pub const TAG_GPS_MEASURE_MODE: u16 = 0x000Au16
+pub const TAG_GPS_DOP: u16 = 0x000Bu16
+pub const TAG_GPS_SPEED_REF: u16 = 0x000Cu16
+pub const TAG_GPS_SPEED: u16 = 0x000Du16
+pub const TAG_GPS_TRACK_REF: u16 = 0x000Eu16
+pub const TAG_GPS_TRACK: u16 = 0x000Fu16
+pub const TAG_GPS_IMG_DIRECTION_REF: u16 = 0x0010u16
+pub const TAG_GPS_IMG_DIRECTION: u16 = 0x0011u16
+pub const TAG_GPS_MAP_DATUM: u16 = 0x0012u16
+pub const TAG_GPS_DEST_LATITUDE_REF: u16 = 0x0013u16
+pub const TAG_GPS_DEST_LATITUDE: u16 = 0x0014u16
+pub const TAG_GPS_DEST_LONGITUDE_REF: u16 = 0x0015u16
+pub const TAG_GPS_DEST_LONGITUDE: u16 = 0x0016u16
+pub const TAG_GPS_DEST_BEARING_REF: u16 = 0x0017u16
+pub const TAG_GPS_DEST_BEARING: u16 = 0x0018u16
+pub const TAG_GPS_DEST_DISTANCE_REF: u16 = 0x0019u16
+pub const TAG_GPS_DEST_DISTANCE: u16 = 0x001Au16
+pub const TAG_GPS_PROCESSING_METHOD: u16 = 0x001Bu16
+pub const TAG_GPS_AREA_INFORMATION: u16 = 0x001Cu16
+pub const TAG_GPS_DATE_STAMP: u16 = 0x001Du16
+pub const TAG_GPS_DIFFERENTIAL: u16 = 0x001Eu16
+pub const TAG_GPS_H_POSITIONING_ERROR: u16 = 0x001Fu16
+
+// ---------------------------------------------------------------------------
+// Interoperability IFD Tags
+// ---------------------------------------------------------------------------
+
+pub const TAG_INTEROP_INDEX: u16 = 0x0001u16
+pub const TAG_INTEROP_VERSION: u16 = 0x0002u16
+pub const TAG_RELATED_IMAGE_FILE_FORMAT: u16 = 0x1000u16
+pub const TAG_RELATED_IMAGE_WIDTH: u16 = 0x1001u16
+pub const TAG_RELATED_IMAGE_LENGTH: u16 = 0x1002u16
+
+// ---------------------------------------------------------------------------
+// Canonical Tag Name Dictionary
+// ---------------------------------------------------------------------------
+
+/// Look up the canonical EXIF 2.32 / TIFF 6.0 tag name for `(ifd, tag)`.
+/// Returns `.None` for vendor-private or unrecognized tag IDs.
+pub fn tag_name(ifd: IfdId, tag: u16) -> Option<str> {
+    match ifd {
+        .GpsIfd => gps_tag_name(tag),
+        .InteropIfd => interop_tag_name(tag),
+        .Ifd0 => standard_tag_name(tag),
+        .Ifd1 => standard_tag_name(tag),
+        .ExifIfd => standard_tag_name(tag),
+    }
+}
+
+/// Return the canonical tag name for `(ifd, tag)`, or `"Tag(0xXXXX)"` if unrecognized.
+pub fn tag_display_name(ifd: IfdId, tag: u16) -> str {
+    if tag_name(ifd, tag) is .Some(n) {
+        return n
+    }
+    "Tag(${format_hex_u16(tag)})"
+}
+
+/// Format a 16-bit tag identifier as `"0xXXXX"` uppercase hexadecimal.
+pub fn format_hex_u16(v: u16) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64)
+    out.push_str("0x")
+    out.push_byte(hex[((v >> 12u16) & 0x0Fu16).to_u64()])
+    out.push_byte(hex[((v >> 8u16) & 0x0Fu16).to_u64()])
+    out.push_byte(hex[((v >> 4u16) & 0x0Fu16).to_u64()])
+    out.push_byte(hex[(v & 0x0Fu16).to_u64()])
+    out.to_str() ?? "0x0000"
+}
+
+priv fn gps_tag_name(tag: u16) -> Option<str> {
+    match tag {
+        0x0000u16 => .Some("GPSVersionID"),
+        0x0001u16 => .Some("GPSLatitudeRef"),
+        0x0002u16 => .Some("GPSLatitude"),
+        0x0003u16 => .Some("GPSLongitudeRef"),
+        0x0004u16 => .Some("GPSLongitude"),
+        0x0005u16 => .Some("GPSAltitudeRef"),
+        0x0006u16 => .Some("GPSAltitude"),
+        0x0007u16 => .Some("GPSTimeStamp"),
+        0x0008u16 => .Some("GPSSatellites"),
+        0x0009u16 => .Some("GPSStatus"),
+        0x000Au16 => .Some("GPSMeasureMode"),
+        0x000Bu16 => .Some("GPSDOP"),
+        0x000Cu16 => .Some("GPSSpeedRef"),
+        0x000Du16 => .Some("GPSSpeed"),
+        0x000Eu16 => .Some("GPSTrackRef"),
+        0x000Fu16 => .Some("GPSTrack"),
+        0x0010u16 => .Some("GPSImgDirectionRef"),
+        0x0011u16 => .Some("GPSImgDirection"),
+        0x0012u16 => .Some("GPSMapDatum"),
+        0x0013u16 => .Some("GPSDestLatitudeRef"),
+        0x0014u16 => .Some("GPSDestLatitude"),
+        0x0015u16 => .Some("GPSDestLongitudeRef"),
+        0x0016u16 => .Some("GPSDestLongitude"),
+        0x0017u16 => .Some("GPSDestBearingRef"),
+        0x0018u16 => .Some("GPSDestBearing"),
+        0x0019u16 => .Some("GPSDestDistanceRef"),
+        0x001Au16 => .Some("GPSDestDistance"),
+        0x001Bu16 => .Some("GPSProcessingMethod"),
+        0x001Cu16 => .Some("GPSAreaInformation"),
+        0x001Du16 => .Some("GPSDateStamp"),
+        0x001Eu16 => .Some("GPSDifferential"),
+        0x001Fu16 => .Some("GPSHPositioningError"),
+        _ => .None,
+    }
+}
+
+priv fn interop_tag_name(tag: u16) -> Option<str> {
+    match tag {
+        0x0001u16 => .Some("InteroperabilityIndex"),
+        0x0002u16 => .Some("InteroperabilityVersion"),
+        0x1000u16 => .Some("RelatedImageFileFormat"),
+        0x1001u16 => .Some("RelatedImageWidth"),
+        0x1002u16 => .Some("RelatedImageLength"),
+        _ => .None,
+    }
+}
+
+priv fn standard_tag_name(tag: u16) -> Option<str> {
+    match tag {
+        0x00FEu16 => .Some("NewSubfileType"),
+        0x0100u16 => .Some("ImageWidth"),
+        0x0101u16 => .Some("ImageLength"),
+        0x0102u16 => .Some("BitsPerSample"),
+        0x0103u16 => .Some("Compression"),
+        0x0106u16 => .Some("PhotometricInterpretation"),
+        0x010Du16 => .Some("DocumentName"),
+        0x010Eu16 => .Some("ImageDescription"),
+        0x010Fu16 => .Some("Make"),
+        0x0110u16 => .Some("Model"),
+        0x0111u16 => .Some("StripOffsets"),
+        0x0112u16 => .Some("Orientation"),
+        0x0115u16 => .Some("SamplesPerPixel"),
+        0x0116u16 => .Some("RowsPerStrip"),
+        0x0117u16 => .Some("StripByteCounts"),
+        0x011Au16 => .Some("XResolution"),
+        0x011Bu16 => .Some("YResolution"),
+        0x011Cu16 => .Some("PlanarConfiguration"),
+        0x0128u16 => .Some("ResolutionUnit"),
+        0x012Du16 => .Some("TransferFunction"),
+        0x0131u16 => .Some("Software"),
+        0x0132u16 => .Some("DateTime"),
+        0x013Bu16 => .Some("Artist"),
+        0x013Cu16 => .Some("HostComputer"),
+        0x013Eu16 => .Some("WhitePoint"),
+        0x013Fu16 => .Some("PrimaryChromaticities"),
+        0x0201u16 => .Some("JPEGInterchangeFormat"),
+        0x0202u16 => .Some("JPEGInterchangeFormatLength"),
+        0x0211u16 => .Some("YCbCrCoefficients"),
+        0x0212u16 => .Some("YCbCrSubSampling"),
+        0x0213u16 => .Some("YCbCrPositioning"),
+        0x0214u16 => .Some("ReferenceBlackWhite"),
+        0x8298u16 => .Some("Copyright"),
+        0x829Au16 => .Some("ExposureTime"),
+        0x829Du16 => .Some("FNumber"),
+        0x8769u16 => .Some("ExifIFDPointer"),
+        0x8822u16 => .Some("ExposureProgram"),
+        0x8824u16 => .Some("SpectralSensitivity"),
+        0x8825u16 => .Some("GPSInfoIFDPointer"),
+        0x8827u16 => .Some("ISOSpeedRatings"),
+        0x8828u16 => .Some("OECF"),
+        0x8830u16 => .Some("SensitivityType"),
+        0x8831u16 => .Some("StandardOutputSensitivity"),
+        0x8832u16 => .Some("RecommendedExposureIndex"),
+        0x8833u16 => .Some("ISOSpeed"),
+        0x8834u16 => .Some("ISOSpeedLatitudeyyy"),
+        0x8835u16 => .Some("ISOSpeedLatitudezzz"),
+        0x9000u16 => .Some("ExifVersion"),
+        0x9003u16 => .Some("DateTimeOriginal"),
+        0x9004u16 => .Some("DateTimeDigitized"),
+        0x9010u16 => .Some("OffsetTime"),
+        0x9011u16 => .Some("OffsetTimeOriginal"),
+        0x9012u16 => .Some("OffsetTimeDigitized"),
+        0x9101u16 => .Some("ComponentsConfiguration"),
+        0x9102u16 => .Some("CompressedBitsPerPixel"),
+        0x9201u16 => .Some("ShutterSpeedValue"),
+        0x9202u16 => .Some("ApertureValue"),
+        0x9203u16 => .Some("BrightnessValue"),
+        0x9204u16 => .Some("ExposureBiasValue"),
+        0x9205u16 => .Some("MaxApertureValue"),
+        0x9206u16 => .Some("SubjectDistance"),
+        0x9207u16 => .Some("MeteringMode"),
+        0x9208u16 => .Some("LightSource"),
+        0x9209u16 => .Some("Flash"),
+        0x920Au16 => .Some("FocalLength"),
+        0x9214u16 => .Some("SubjectArea"),
+        0x927Cu16 => .Some("MakerNote"),
+        0x9286u16 => .Some("UserComment"),
+        0x9290u16 => .Some("SubSecTime"),
+        0x9291u16 => .Some("SubSecTimeOriginal"),
+        0x9292u16 => .Some("SubSecTimeDigitized"),
+        0x9400u16 => .Some("Temperature"),
+        0x9401u16 => .Some("Humidity"),
+        0x9402u16 => .Some("Pressure"),
+        0x9403u16 => .Some("WaterDepth"),
+        0x9404u16 => .Some("Acceleration"),
+        0x9405u16 => .Some("CameraElevationAngle"),
+        0xA000u16 => .Some("FlashpixVersion"),
+        0xA001u16 => .Some("ColorSpace"),
+        0xA002u16 => .Some("PixelXDimension"),
+        0xA003u16 => .Some("PixelYDimension"),
+        0xA004u16 => .Some("RelatedSoundFile"),
+        0xA005u16 => .Some("InteroperabilityIFDPointer"),
+        0xA20Bu16 => .Some("FlashEnergy"),
+        0xA20Cu16 => .Some("SpatialFrequencyResponse"),
+        0xA20Eu16 => .Some("FocalPlaneXResolution"),
+        0xA20Fu16 => .Some("FocalPlaneYResolution"),
+        0xA210u16 => .Some("FocalPlaneResolutionUnit"),
+        0xA214u16 => .Some("SubjectLocation"),
+        0xA215u16 => .Some("ExposureIndex"),
+        0xA217u16 => .Some("SensingMethod"),
+        0xA300u16 => .Some("FileSource"),
+        0xA301u16 => .Some("SceneType"),
+        0xA302u16 => .Some("CFAPattern"),
+        0xA401u16 => .Some("CustomRendered"),
+        0xA402u16 => .Some("ExposureMode"),
+        0xA403u16 => .Some("WhiteBalance"),
+        0xA404u16 => .Some("DigitalZoomRatio"),
+        0xA405u16 => .Some("FocalLengthIn35mmFilm"),
+        0xA406u16 => .Some("SceneCaptureType"),
+        0xA407u16 => .Some("GainControl"),
+        0xA408u16 => .Some("Contrast"),
+        0xA409u16 => .Some("Saturation"),
+        0xA40Au16 => .Some("Sharpness"),
+        0xA40Bu16 => .Some("DeviceSettingDescription"),
+        0xA40Cu16 => .Some("SubjectDistanceRange"),
+        0xA420u16 => .Some("ImageUniqueID"),
+        0xA430u16 => .Some("CameraOwnerName"),
+        0xA431u16 => .Some("BodySerialNumber"),
+        0xA432u16 => .Some("LensSpecification"),
+        0xA433u16 => .Some("LensMake"),
+        0xA434u16 => .Some("LensModel"),
+        0xA435u16 => .Some("LensSerialNumber"),
+        0xA460u16 => .Some("CompositeImage"),
+        0xA500u16 => .Some("Gamma"),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EXIF 2.32 UserComment (Tag 0x9286) Character Code Decoder
+// ---------------------------------------------------------------------------
+
+/// Character code declared in the 8-byte header of an EXIF `UserComment` (`0x9286`) field.
+@derive(Copy, Eq, Show)
+pub enum UserCommentEncoding {
+    /// `"ASCII\0\0\0"` (ITU-T T.50 IA5 / ASCII).
+    Ascii,
+    /// `"UNICODE\0"` (UTF-16 in the TIFF byte order, or BOM-indicated).
+    Unicode,
+    /// `"JIS\0\0\0\0\0"` (JIS X208-1990).
+    Jis,
+    /// `"\0\0\0\0\0\0\0\0"` or no recognized 8-byte code prefix.
+    Undefined,
+}
+
+/// Decoded EXIF `UserComment` (`0x9286`) carrying both the declared encoding and text payload.
+@derive(Eq, Show)
+pub struct UserComment {
+    /// Character encoding identified by the 8-byte EXIF header.
+    pub encoding: UserCommentEncoding,
+    /// Decoded UTF-8 string with trailing NUL padding trimmed.
+    pub text: str,
+}
+
+priv fn eq_bytes8(raw: [u8], b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> bool {
+    raw.len() >= 8u64
+        && raw[0u64] == b0
+        && raw[1u64] == b1
+        && raw[2u64] == b2
+        && raw[3u64] == b3
+        && raw[4u64] == b4
+        && raw[5u64] == b5
+        && raw[6u64] == b6
+        && raw[7u64] == b7
+}
+
+priv fn trim_trailing_nuls(data: [u8]) -> [u8] {
+    let end: u64 = loop (i: u64 = data.len()) {
+        if i == 0u64 { break 0u64 }
+        if data[i - 1u64] != 0u8 { break i }
+        continue(i - 1u64)
+    }
+    data[0u64..end]
+}
+
+priv fn decode_utf16_bytes(data: [u8], default_order: ByteOrder) -> str {
+    let n: u64 = data.len()
+    if n < 2u64 { return "" }
+    let mut_order: ByteOrder = default_order
+    let start: u64 = 0u64
+    // Respect explicit UTF-16 BOM when present.
+    if data[0u64] == 0xFEu8 && data[1u64] == 0xFFu8 {
+        mut_order = .BigEndian
+        start = 2u64
+    } else if data[0u64] == 0xFFu8 && data[1u64] == 0xFEu8 {
+        mut_order = .LittleEndian
+        start = 2u64
+    }
+    let count: u64 = (n - start) / 2u64
+    let units: Vec<u16> = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        let off: u64 = start + i * 2u64
+        let u: u16 = match mut_order {
+            .LittleEndian => std.bytes.load_u16_le(data, off),
+            .BigEndian => std.bytes.load_u16_be(data, off),
+        }
+        units.push(u)
+    }
+    // Strip trailing UTF-16 NUL units.
+    while units.len() > 0u64 && units[units.len() - 1u64] == 0u16 {
+        units.truncate(units.len() - 1u64)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Parse an EXIF `UserComment` (`0x9286`) raw byte payload per JEITA CP-3451C §4.6.4,
+/// detecting `ASCII\0\0\0`, `UNICODE\0`, `JIS\0\0\0\0\0`, and undefined `\0\0\0\0\0\0\0\0` headers.
+pub fn parse_user_comment(raw: [u8], byte_order: ByteOrder) -> UserComment {
+    // "ASCII\0\0\0"
+    if eq_bytes8(raw, 0x41u8, 0x53u8, 0x43u8, 0x49u8, 0x49u8, 0x00u8, 0x00u8, 0x00u8) {
+        let body: [u8] = trim_trailing_nuls(raw[8u64..raw.len()])
+        return UserComment { encoding: .Ascii, text: std.text.from_utf8_lossy(body) }
+    }
+    // "UNICODE\0"
+    if eq_bytes8(raw, 0x55u8, 0x4Eu8, 0x49u8, 0x43u8, 0x4Fu8, 0x44u8, 0x45u8, 0x00u8) {
+        let text: str = decode_utf16_bytes(raw[8u64..raw.len()], byte_order)
+        return UserComment { encoding: .Unicode, text }
+    }
+    // "JIS\0\0\0\0\0"
+    if eq_bytes8(raw, 0x4Au8, 0x49u8, 0x53u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8) {
+        let body: [u8] = trim_trailing_nuls(raw[8u64..raw.len()])
+        return UserComment { encoding: .Jis, text: std.text.from_utf8_lossy(body) }
+    }
+    // "\0\0\0\0\0\0\0\0"
+    if eq_bytes8(raw, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8) {
+        let body: [u8] = trim_trailing_nuls(raw[8u64..raw.len()])
+        return UserComment { encoding: .Undefined, text: std.text.from_utf8_lossy(body) }
+    }
+    let body: [u8] = trim_trailing_nuls(raw)
+    UserComment { encoding: .Undefined, text: std.text.from_utf8_lossy(body) }
+}
+
+/// Convenience helper returning just the decoded UTF-8 string of an EXIF `UserComment` (`0x9286`).
+pub fn decode_user_comment(raw: [u8], byte_order: ByteOrder) -> str {
+    parse_user_comment(raw, byte_order).text
+}
