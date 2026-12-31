@@ -1,5 +1,9 @@
 # `exif_tiff`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/exif-tiff@v0.1.0 --name exif_tiff` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` zero-decode **EXIF 2.32 (JEITA CP-3451C)**, **TIFF 6.0 (`II`/`MM`)**, **GPS WGS84**, and **IPTC IIM v4** metadata extractor, binary EXIF/IPTC serializer, RFC 8259 JSON exporter, and lossless JPEG privacy sanitizer across **JPEG**, **TIFF**, **PNG (`eXIf`)**, and **WebP (`EXIF`)** containers.
 
 - **Zero-decode metadata extraction** — operates 100% over `[u8]` in memory without decoding image pixels, stopping at JPEG `SOS` and O(1)-skipping PNG/WebP chunks.
@@ -109,6 +113,27 @@ let sanitized: Vec<u8> = exif_tiff.strip_jpeg_metadata(raw_jpeg)?
 - **BigTIFF (`0x002B`, 64-bit offsets) & HEIF/AVIF (`ISOBMFF` `Exif` box):** currently outside v0.1.0 scope; `detect_container` returns `.Unknown` and `parse_tiff` rejects magic != `42` with `InvalidTiffMagic`.
 - **Multi-segment JPEG APP13 IPTC (> 64 KiB split across multiple APP13 markers):** `find_iptc_payload_span` extracts single-segment APP13 blocks with 0 heap allocations.
 - **XMP XML parsing:** `find_xmp_payload_span` locates raw XMP XML spans in JPEG and WebP with 0 heap allocations; full RDF/XML property parsing is left to callers.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `kamadak-exif` 0.6.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`11620525812250850296`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 93-exif-tiff Benchmark Workload (EXIF 2.32 & TIFF 6.0 Metadata Extraction Across JPEG APP1 and Raw TIFF)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.107 ms/call | 0.283 ms/call | **Blood 2.65× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1664 KiB | 2256 KiB | -26% |
+| **Native ELF binary** (stripped release) | 161.0 KiB | 354.1 KiB | -55% |
+| **Release build time** (cold) | 1.5s | 4.5s | 3.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.280 ms/call | 0.385 ms/call | **Blood 1.37× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 31.9 KiB / **12.3 KiB** | 81.7 KiB / 30.5 KiB | -60% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 24.8 KiB / **11.5 KiB** | 68.4 KiB / 29.0 KiB | -60% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0` (0.83s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.65× faster natively** (`0.107 ms` vs `0.283 ms`) and **Blood is 1.37× faster in WASM32** (-60% `Oz` gz), with `0 unsafe`, `caps: []`, -55% native ELF, and -26% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
