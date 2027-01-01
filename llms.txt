@@ -1,0 +1,28 @@
+# exif-tiff (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-decode EXIF 2.32 / TIFF 6.0 IFD, GPS WGS84, and IPTC IIM binary metadata extractor for JPEG, TIFF, PNG, and WebP
+
+- Version: v0.1.0
+- Package name: exif_tiff
+- Install: `blood pkg add github:Blood-Libs/exif-tiff@v0.1.0 --name exif_tiff`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/exif-tiff
+- Docs: https://blood-libs.github.io/exif-tiff/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.107 ms vs Rust 0.283 ms (2.65x Rust/Blood)
+- WASM32: Blood 0.280 ms vs Rust 0.385 ms
+- Native ELF: Blood 161.0 KiB vs Rust 354.1 KiB (-55%)
+- Peak RSS: Blood 1664 KiB vs Rust 2256 KiB (-26%)
+
+## Modules (7 source files, 4809 LOC, 27 pub fn)
+- `container.blood` (626 LOC, 7 pub fn, 2 pub types)
+- `error.blood` (74 LOC, 0 pub fn, 1 pub types)
+- `exif.blood` (611 LOC, 4 pub fn, 3 pub types)
+- `gps.blood` (286 LOC, 4 pub fn, 1 pub types)
+- `iptc.blood` (285 LOC, 4 pub fn, 21 pub types)
+- `tags.blood` (490 LOC, 5 pub fn, 154 pub types)
+- `tiff.blood` (1164 LOC, 3 pub fn, 12 pub types)
